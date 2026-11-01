@@ -26,7 +26,8 @@ interface IndiaLiveMapProps {
   alerts: SachetAlert[];
   selectedAlertId: string | null;
   onSelectAlert: (alert: SachetAlert) => void;
-  userCoordinates?: [number, number] | null;
+  userCoordinates?: [number, number] | null;
+
 }
 
 const INDIA_BOUNDS = {
@@ -317,7 +318,8 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
   alerts,
   selectedAlertId,
   onSelectAlert,
-  userCoordinates,
+  userCoordinates,
+
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
@@ -614,32 +616,6 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
             </span>
           </button>
         ))}
-      </div>
-
-      {/* Bottom Floating Map Legend */}
-      <div className="absolute bottom-3 left-3 z-10 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-3 shadow-lg max-w-xs hidden sm:block pointer-events-auto text-xs space-y-1.5">
-        <div className="font-bold text-[11px] uppercase tracking-wider text-slate-500 flex items-center gap-1">
-          <Activity className="w-3.5 h-3.5 text-indigo-600" />
-          <span>{uiText('present.legendTitle')}</span>
-        </div>
-        <div className="grid grid-cols-1 gap-y-1.5 text-[11px] text-slate-700">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-            <span>{uiText('present.legendHighPriority')}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Wind className="w-3.5 h-3.5 text-amber-500" />
-            <span>{uiText('present.legendModeratePriority')}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Layers className="w-3.5 h-3.5 text-rose-500" />
-            <span>{uiText('present.legendBoundary')}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <MapPin className="w-3.5 h-3.5 text-indigo-600" />
-            <span>{uiText('present.legendYourLocation')}</span>
-          </div>
-        </div>
       </div>
     </div>
   );
