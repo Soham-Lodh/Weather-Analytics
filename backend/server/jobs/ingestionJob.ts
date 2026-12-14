@@ -439,6 +439,7 @@ async function ingest(): Promise<JobResult> {
             }),
           });
           result.recordsUpdated += retired;
+          if (retired) cache.invalidate('past');
           cache.invalidate('present');
         }
       }

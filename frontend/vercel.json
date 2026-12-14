@@ -1,8 +1,24 @@
 {
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/",
       "destination": "/index.html"
+    },
+    {
+      "source": "/present",
+      "destination": "/present.html"
+    },
+    {
+      "source": "/past",
+      "destination": "/past.html"
+    },
+    {
+      "source": "/team",
+      "destination": "/team.html"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/private.html"
     }
   ],
   "headers": [
@@ -24,5 +40,6 @@
         }
       ]
     }
-  ]
+  ],
+  "trailingSlash": false
 }

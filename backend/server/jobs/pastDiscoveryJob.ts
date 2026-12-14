@@ -1,8 +1,9 @@
-import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
+import { cache } from '../lib/cache';
+import { isSupabaseConfigured } from '../db/supabase';
 import { researchHistoricalDisaster, type HistoricalResearchResult } from '../lib/researchOrchestrator';
 import { titleCaseEventName } from '../lib/researchOrchestrator';
 import { startJobRun, finishJobRun, type JobResult } from './jobRunner';
-import { HISTORICAL_DISASTERS_CATALOG } from '../data/historicalDisasters';
+import { catalogEntries } from './catalog';
 
 /**
  * Past-discovery job — the automated growth engine for the Past layer.
@@ -31,10 +32,6 @@ function releaseLock(key: string): void {
   jobLocks.delete(key);
 }
 
-function slug(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 80);
-}
-
 /** Discovery queries: rotating recent-event probes by state and hazard. */
 const RECENT_PROBES = [
   'India flood latest week',
@@ -55,14 +52,6 @@ export interface PastDiscoveryResult extends JobResult {
   createdEventKeys: string[];
   skippedAlreadyPresent: number;
   failedQueries: Array<{ query: string; error: string }>;
-}
-
-async function eventKeyExists(eventKey: string): Promise<boolean> {
-  const rows = await supabaseRest<Array<{ id: string }>>(
-    `canonical_events?event_key=eq.${encodeURIComponent(eventKey)}&select=id&limit=1`,
-    { method: 'GET' },
-  ).catch(() => []);
-  return rows.length > 0;
 }
 
 export async function runPastDiscoveryJob(maxCandidates = 6): Promise<PastDiscoveryResult> {
@@ -95,23 +84,16 @@ export async function runPastDiscoveryJob(maxCandidates = 6): Promise<PastDiscov
   const runId = await startJobRun('past_discovery');
 
   try {
-    // ---- Candidate set 1: curated catalog items missing from the DB ----
-    const candidates: string[] = [];
-    for (const item of HISTORICAL_DISASTERS_CATALOG) {
-      const year = item.eventDate ? new Date(item.eventDate).getUTCFullYear() : item.year;
-      const eventKey = `${slug(item.disasterType)}-${slug(item.state || item.location || 'india')}-${year}-${slug(item.eventName)}`;
-      const present = await eventKeyExists(eventKey).catch(() => true);
-      if (present) {
-        result.skippedAlreadyPresent += 1;
-      } else {
-        candidates.push(item.eventName);
-      }
-    }
-
-    // ---- Candidate set 2: rotating recent-event probes (time-bucketed so
-    //      successive runs explore different regions) ----
+    const catalog = await catalogEntries();
+    const missing = catalog.filter(entry => !entry.present);
+    result.skippedAlreadyPresent = catalog.length - missing.length;
+    const budget = Math.max(0, Math.floor(maxCandidates));
     const hourBucket = Math.floor(Date.now() / (6 * 3600 * 1000));
-    const probeCount = Math.min(3, Math.max(0, maxCandidates - candidates.length));
+    // Rotate the first candidate so repeated failures can't starve later entries.
+    const offset = Math.floor(hourBucket / 2) % Math.max(1, missing.length);
+    const candidates = [...missing.slice(offset), ...missing.slice(0, offset)]
+      .slice(0, budget).map(entry => entry.item.eventName);
+    const probeCount = Math.min(3, budget - candidates.length);
     for (let i = 0; i < probeCount; i += 1) {
       candidates.push(RECENT_PROBES[(hourBucket + i) % RECENT_PROBES.length]);
     }
@@ -124,9 +106,8 @@ export async function runPastDiscoveryJob(maxCandidates = 6): Promise<PastDiscov
       try {
         const research: HistoricalResearchResult = await researchHistoricalDisaster(query, {
           historical: true,
-          // The candidate came from "not in DB" logic, so skip the DB
-          // short-circuit for catalog probes; recent probes still benefit.
-          forceResearch: !HISTORICAL_DISASTERS_CATALOG.some((item) => item.eventName === query),
+          // A fuzzy database match can still satisfy an exact-key miss.
+          forceResearch: false,
           maxResultsPerSource: 5,
         });
 
@@ -166,5 +147,8 @@ export async function runPastDiscoveryJob(maxCandidates = 6): Promise<PastDiscov
   }
 
   if (runId) await finishJobRun(runId, result);
+  if (result.recordsCreated) {
+    cache.invalidate('past');
+  }
   return result;
 }

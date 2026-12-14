@@ -113,9 +113,12 @@ export async function computeInsights(eventType?: string): Promise<InsightsPaylo
         { method: 'GET' },
       ),
     ]);
-    const rows = [...activeRows, ...pastRows].filter(
-      (row, index, all) => all.findIndex((candidate) => candidate.id === row.id) === index,
-    );
+    const seen = new Set<string>();
+    const rows = [...activeRows, ...pastRows].filter(row => {
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
 
     if (rows.length === 0) return { ...EMPTY, cacheStatus: 'MISS' };
 

@@ -169,13 +169,24 @@ interface ManualJobState {
   error: string | null;
 }
 
-const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: string | null }) => {
+  const insightsVersion = useRef(0);
+  const loadInsights = useCallback(async (eventType: string | null) => {
+    const version = ++insightsVersion.current;
+    try {
+      const data = await api.get<InsightsPayload>(`/api/insights${eventType ? `?eventType=${encodeURIComponent(eventType)}` : ''}`);
+      if (version === insightsVersion.current) setInsights(data);
+    } catch (err) {
+      if (version === insightsVersion.current) setError((err as Error).message);
+    }
+  }, []);
+
+  const loadAll = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
-    const eventType = options?.eventType !== undefined ? options.eventType : eventTypeFilterRef.current;
+    const eventType = eventTypeFilterRef.current;
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const [ov, ev, pastEv, rep, src, jb, emb, ai, ins] = await Promise.all([
+      const [ov, ev, pastEv, rep, src, jb, emb, ai] = await Promise.all([
         api.get<Overview>('/api/admin/overview'),
         api.get<{ events: AdminEventRow[] }>('/api/admin/events'),
         api.get<{ events: AdminPastEventRow[] }>('/api/admin/past-events'),
@@ -186,7 +197,7 @@ const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: str
         api.get<AiHealth>('/api/admin/ai-health'),
         // Event-type filter is applied SERVER-SIDE (spec 6): the API narrows
         // the dataset so every graph genuinely reflects the selection.
-        api.get<InsightsPayload>(`/api/insights${eventType ? `?eventType=${encodeURIComponent(eventType)}` : ''}`),
+        loadInsights(eventType),
       ]);
       setOverview(ov);
       setEvents(ev.events || []);
@@ -194,7 +205,6 @@ const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: str
       setReports(rep.reports || []);
       setSources(src.sources || []);
       setJobs(jb.jobs || []);
-      setInsights(ins);
       setEmbeddings(emb);
       setAiHealth(ai);
     } catch (err) {
@@ -203,7 +213,7 @@ const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: str
     } finally {
       if (!silent) setLoading(false);
     }
-  }, []);
+  }, [loadInsights]);
 
   useEffect(() => { void loadAll(); }, [loadAll]);
 
@@ -821,7 +831,7 @@ const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: str
                   onClick={() => {
                     const next = active ? null : type.eventType;
                     setEventTypeFilter(next);
-                    void loadAll({ silent: true, eventType: next });
+                    void loadInsights(next);
                   }}
                   className={cx(
                     'px-3 py-1.5 rounded-full text-[11px] font-bold border transition-all cursor-pointer',
@@ -842,7 +852,7 @@ const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: str
               type="button"
               onClick={() => {
                 setEventTypeFilter(null);
-                void loadAll({ silent: true, eventType: null });
+                void loadInsights(null);
               }}
               className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-bold border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 transition-all cursor-pointer"
             >

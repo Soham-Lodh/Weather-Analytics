@@ -1,6 +1,8 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { publicPages, routeHead } from './src/lib/metadata';
 import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
 
@@ -8,7 +10,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), {
+      name: 'route-metadata',
+      transformIndexHtml(html, context) {
+        if (context.server) return html.replace('<!-- route-head -->', routeHead(context.path));
+      },
+      writeBundle({ dir }) {
+        if (!dir) return;
+        // Reuse the final hashed asset references for direct links and social previews.
+        const html = readFileSync(path.join(dir, 'index.html'), 'utf8');
+        if (!html.includes('<!-- route-head -->')) throw new Error('Route metadata placeholder missing');
+        for (const route of [...publicPages.keys(), '/private']) {
+          const file = (route.slice(1) || 'index') + '.html';
+          writeFileSync(path.join(dir, file), html.replace('<!-- route-head -->', routeHead(route)));
+        }
+      },
+    }],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, 'src'),

@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   ChevronDown,
 } from 'lucide-react';
+import { prefetchPastArchive } from '../lib/pastCache';
 import { useAuth } from '../lib/AuthContext';
 
 interface NavbarProps {
@@ -71,7 +72,12 @@ export const Navbar: React.FC<NavbarProps> = ({
     setIsAccountMenuOpen(false);
   };
 
-  /** First initial of the display name for the circular avatar. */
+  const follow = (event: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    go(path);
+  };
+
   const initial = (user?.email || '?').charAt(0).toUpperCase();
 
   const isActive = (path: string) =>
@@ -79,46 +85,49 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   return (
     <header className="fixed top-0 left-0 right-0 z-50 bg-[#ECF8F8]/70 backdrop-blur-md border-b border-[#DDDDDD]/60 shadow-sm font-sans">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 lg:gap-4">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
 
         {/* Logo and Application Name */}
-        <div className="flex items-center gap-2 cursor-pointer select-none shrink-0" onClick={() => go('/')}>
+        <a href="/" className="flex items-center gap-2 cursor-pointer select-none shrink-0" onClick={event => follow(event, '/')}>
           <img src="/favicon.svg" className="w-8 h-8 rounded-lg border border-[#DDDDDD]/40" alt="Logo" />
           <span className="font-bold text-sm text-[#0F1B29] tracking-wider leading-none flex flex-col uppercase font-sans">
             <span>Aapda</span>
             <span>Drishti</span>
           </span>
-        </div>
+        </a>
 
         {/* Center Desktop Navigation links */}
-        <nav className="hidden lg:flex items-center gap-1">
+        <nav className="hidden md:flex items-center gap-1">
           {navItems.map((item) => (
-            <button
+            <a
               key={item.path}
-              type="button"
-              onClick={() => go(item.path)}
+              href={item.path}
+              aria-current={isActive(item.path) ? 'page' : undefined}
+              onPointerEnter={item.path === '/past' ? prefetchPastArchive : undefined}
+              onFocus={item.path === '/past' ? prefetchPastArchive : undefined}
+              onClick={event => follow(event, item.path)}
               className={`px-4 py-2 rounded-xl text-sm font-semibold transition-all duration-200 ${isActive(item.path)
                   ? 'text-[#0F1B29] bg-[#DDDDDD]/60 font-bold'
                   : 'text-[#747F8D] hover:text-[#0F1B29] hover:bg-[#DDDDDD]/40'
                 }`}
             >
               {item.label}
-            </button>
+            </a>
           ))}
         </nav>
 
         {/* Right side controls */}
-        <div className="flex items-center gap-2.5 ml-auto">
+        <div className="flex items-center gap-2 md:gap-2.5 ml-auto md:ml-0">
           {/* AI Chatbot button */}
           {onOpenVoiceAssistant && (
             <button
               type="button"
               onClick={onOpenVoiceAssistant}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F1B29] hover:bg-[#0f1b29]/90 text-white text-xs sm:text-sm font-semibold transition-all duration-200 shadow-sm cursor-pointer"
+              className="flex items-center gap-1.5 p-2 rounded-lg md:px-3.5 md:py-1.5 md:rounded-xl bg-[#0F1B29] hover:bg-[#0f1b29]/90 text-white text-xs sm:text-sm font-semibold transition-all duration-200 shadow-sm cursor-pointer"
               title="Open AI Chatbot"
             >
               <Bot className="w-4 h-4 shrink-0" />
-              <span className="hidden lg:inline">AI Chatbot</span>
+              <span className="hidden md:inline">AI Chatbot</span>
             </button>
           )}
 
@@ -127,7 +136,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={onRefreshFeed}
-              className="hidden lg:block p-2 rounded-xl bg-white hover:bg-[#ECF8F8] border border-[#DDDDDD] text-[#747F8D] hover:text-[#0F1B29] transition-colors shadow-sm cursor-pointer"
+              className="hidden md:block p-2 rounded-xl bg-white hover:bg-[#ECF8F8] border border-[#DDDDDD] text-[#747F8D] hover:text-[#0F1B29] transition-colors shadow-sm cursor-pointer"
               title="Refresh feed"
             >
               <RefreshCw className="w-4 h-4" />
@@ -136,7 +145,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* Auth-aware account control */}
           {loading ? (
-            <div className="w-9 h-9 rounded-full bg-[#DDDDDD]/50 animate-pulse" aria-hidden />
+            <div className="hidden md:block w-9 h-9 rounded-full bg-[#DDDDDD]/50 animate-pulse" aria-hidden />
           ) : user ? (
             <div className="relative" ref={accountMenuRef}>
               <button
@@ -144,7 +153,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => { setIsMobileMenuOpen(false); setIsAccountMenuOpen(open => !open); }}
                 aria-haspopup="menu"
                 aria-expanded={isAccountMenuOpen}
-                className={`flex items-center gap-1 pl-1 pr-1.5 py-1 rounded-full border transition-all duration-200 cursor-pointer shadow-sm ${isAccountMenuOpen
+                className={`flex items-center md:gap-1 md:pl-1 md:pr-1.5 md:py-1 rounded-full md:border transition-all duration-200 cursor-pointer md:shadow-sm ${isAccountMenuOpen
                     ? 'bg-[#DDDDDD]/60 border-[#0F1B29]/30'
                     : 'bg-white border-[#DDDDDD] hover:border-[#0F1B29]/30 hover:bg-[#ECF8F8]'
                   }`}
@@ -152,19 +161,19 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <span
                   aria-hidden
-                  className="w-7 h-7 rounded-full bg-[#0F1B29] text-white text-xs font-bold flex items-center justify-center select-none"
+                  className="w-9 h-9 md:w-7 md:h-7 rounded-full bg-[#0F1B29] text-white text-xs font-bold flex items-center justify-center select-none"
                 >
                   {initial}
                 </span>
                 <ChevronDown
-                  className={`w-3.5 h-3.5 text-[#747F8D] transition-transform duration-200 ${isAccountMenuOpen ? 'rotate-180' : ''}`}
+                  className={`hidden md:block w-3.5 h-3.5 text-[#747F8D] transition-transform duration-200 ${isAccountMenuOpen ? 'rotate-180' : ''}`}
                 />
               </button>
 
               {isAccountMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute -right-12 lg:right-0 top-[calc(100%+8px)] w-64 max-w-[calc(100vw-2rem)] bg-white border border-[#DDDDDD] rounded-2xl shadow-lg overflow-hidden animate-in slide-in-from-top-2 fade-in duration-150"
+                  className="absolute -right-[54px] md:right-0 top-[calc(100%+8px)] w-64 max-w-[calc(100vw-2rem)] bg-white border border-[#DDDDDD] rounded-2xl shadow-lg overflow-hidden animate-in slide-in-from-top-2 fade-in duration-150"
                 >
                   <div className="px-4 py-3.5 border-b border-[#DDDDDD]/70 bg-[#ECF8F8]/60">
                     <p className="text-xs font-semibold text-[#0F1B29] truncate">
@@ -224,7 +233,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={() => go('/profile')}
-              className="hidden lg:block px-4 py-2 rounded-xl bg-[#0F1B29] hover:bg-[#0f1b29]/90 text-white text-xs sm:text-sm font-semibold transition-all duration-200 shadow-sm cursor-pointer"
+              className="hidden md:block px-4 py-2 rounded-xl bg-[#0F1B29] hover:bg-[#0f1b29]/90 text-white text-xs sm:text-sm font-semibold transition-all duration-200 shadow-sm cursor-pointer"
             >
               Sign up
             </button>
@@ -232,7 +241,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Mobile Menu Controls */}
-        <div className="flex lg:hidden items-center gap-2">
+        <div className="flex md:hidden items-center gap-2">
           <button
             type="button"
             aria-label="Navigation menu"
@@ -247,20 +256,23 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Mobile Drawer/Menu */}
       {isMobileMenuOpen && (
-        <div className="lg:hidden bg-[#ECF8F8] border-b border-[#DDDDDD] px-4 pt-2 pb-4 space-y-2 animate-in slide-in-from-top-4 duration-200">
+        <div className="md:hidden bg-[#ECF8F8] border-b border-[#DDDDDD] px-4 pt-2 pb-4 space-y-2 animate-in slide-in-from-top-4 duration-200">
           <nav className="flex flex-col space-y-1">
             {navItems.map((item) => (
-              <button
+              <a
                 key={item.path}
-                type="button"
-                onClick={() => go(item.path)}
+                href={item.path}
+                aria-current={isActive(item.path) ? 'page' : undefined}
+                onPointerEnter={item.path === '/past' ? prefetchPastArchive : undefined}
+                onFocus={item.path === '/past' ? prefetchPastArchive : undefined}
+                onClick={event => follow(event, item.path)}
                 className={`w-full text-left px-4 py-2 rounded-lg text-sm font-semibold transition-all ${isActive(item.path)
                     ? 'text-[#0F1B29] bg-[#DDDDDD] font-bold'
                     : 'text-[#747F8D] hover:text-[#0F1B29] hover:bg-[#DDDDDD]/40'
                   }`}
               >
                 {item.label}
-              </button>
+              </a>
             ))}
 
             {/* Auth entry point for mobile */}

@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { cache } from './cache';
+
 export interface EmbeddingProvider {
   embed(text: string): Promise<number[]>;
   isAvailable(): boolean;
@@ -92,7 +95,10 @@ export async function generateEmbedding(text: string): Promise<number[] | null> 
   const p = getEmbeddingProvider();
   if (!p.isAvailable()) return null;
   try {
-    return await p.embed(text);
+    const input = text.slice(0, 8000);
+    const digest = createHash('sha256').update(input).digest('hex');
+    const key = [p.providerName, p.modelName, p.dimensions, digest].join(':');
+    return await cache.getOrLoad('vectors', key, 300, () => p.embed(input));
   } catch (err) {
     console.warn('Embedding generation failed:', (err as Error).message);
     return null;

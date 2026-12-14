@@ -1,14 +1,16 @@
 import React, { useEffect, useState, lazy, Suspense } from 'react';
 import { Navbar } from './components/Navbar';
-import { TeamPage } from './components/TeamPage';
 import { HeroPage } from './components/HeroPage';
 import { AuthProvider, useAuth } from './lib/AuthContext';
-import { prefetchPastArchive } from './lib/pastCache';
+import { updateMetadata } from './lib/metadata';
 import { apiUrl } from './lib/api';
 
 // Route-level code splitting: each workspace loads on demand so the landing
 // page ships only the shell. Heavy deps (Leaflet, react-markdown) ride along
 // in their page chunks instead of the entry bundle.
+const TeamPage = lazy(() =>
+  import('./components/TeamPage').then((m) => ({ default: m.TeamPage })),
+);
 const PresentWorkspace = lazy(() =>
   import('./components/present/PresentWorkspace').then((m) => ({ default: m.PresentWorkspace })),
 );
@@ -63,70 +65,19 @@ function AppShell() {
   // (it renders null while closed) so conversation state survives reopen.
   const [chatbotLoaded, setChatbotLoaded] = useState<boolean>(false);
 
-  // Render free tier sleeps the backend; the FIRST request after sleep waits
-  // ~30-60s for spin-up. One fire-and-forget GET /api/health on app mount
-  // wakes the instance while the user reads the landing page, so the first
-  // real data request (archive, search, chat) is served warm. Fire once per
-  // page load, ignore the response body entirely, never surface errors.
+  // Only the landing page needs a cold-start hint. Data pages already
+  // reach the API, and navigation to Team does not require a database.
   useEffect(() => {
-    fetch(apiUrl('/api/health'), { keepalive: true }).catch(() => {
-      // Wake-up best effort only: the backend may already be awake, offline,
-      // or blocked — every real feature handles its own errors.
-    });
+    if (window.location.pathname !== '/') return;
+    const timer = window.setTimeout(() => { void fetch(apiUrl('/api/ready')).catch(() => {}); }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {
     if (isVoiceAssistantOpen) setChatbotLoaded(true);
   }, [isVoiceAssistantOpen]);
 
-  // Prime the past-archive cache WITHOUT racing the landing page: wait for the
-  // first paint (requestIdleCallback), an idle network window, and skip when
-  // the user is clearly heading somewhere else. Previous behavior fetched the
-  // ~240KB archive on every app mount, competing with hero content.
-  useEffect(() => {
-    let cancelled = false;
-    const navType = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-    const arrivedViaPast = navType?.redirectCount === 0 && /(^|\/)past(\/|$)/.test(window.location.pathname);
-
-    const start = () => {
-      if (!cancelled) prefetchPastArchive();
-    };
-    const schedule = () => {
-      if (arrivedViaPast) {
-        start();
-        return;
-      }
-      const idle = (cb: () => void): number => {
-        const ric = (window as unknown as { requestIdleCallback?: (fn: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
-        if (typeof ric === 'function') return ric(cb, { timeout: 8000 });
-        return window.setTimeout(cb, 2500);
-      };
-      idle(() => {
-        if (cancelled || document.visibilityState !== 'visible') return;
-        const timer = window.setTimeout(() => {
-          if (!cancelled) start();
-        }, 8000);
-        const clear = () => {
-          window.clearTimeout(timer);
-          if (document.visibilityState === 'visible') {
-            window.removeEventListener('popstate', clear);
-            window.removeEventListener('click', clear);
-            start();
-          }
-        };
-        window.addEventListener('popstate', clear, { once: true });
-        window.addEventListener('click', clear, { once: true });
-      });
-    };
-    schedule();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    document.documentElement.lang = 'en-IN';
-  }, []);
+  useEffect(() => { updateMetadata(currentRoute); }, [currentRoute]);
 
   // Synchronize browser history and navigation
   useEffect(() => {

@@ -46,6 +46,13 @@ for (const width of [320, 375, 425, 768, 1024, 1440]) {
     await expect(page.getByText(/1 without map coordinates/)).toBeVisible();
     const markers = page.locator('.custom-disaster-marker');
     await expect(markers).toHaveCount(50);
+    if (width >= 768) {
+      const gaps = await page.locator('header > div').first().evaluate(el => {
+        const [brand, nav, controls] = Array.from(el.children, child => child.getBoundingClientRect());
+        return [nav.left - brand.right, controls.left - nav.right];
+      });
+      expect(Math.abs(gaps[0] - gaps[1])).toBeLessThanOrEqual(2);
+    }
     if (width < 640) {
       await page.getByRole('button', { name: /Near Me/i }).first().click();
       await page.getByRole('button', { name: /India/i }).first().click();
@@ -53,7 +60,7 @@ for (const width of [320, 375, 425, 768, 1024, 1440]) {
     }
     await fits(page);
     await expect(page.getByText('Admin Panel')).toHaveCount(0);
-    if (width < 1024) await page.getByLabel('Navigation menu').click();
+    if (width < 768) await page.getByLabel('Navigation menu').click();
     await page.getByRole('navigation').getByText('Team').click();
     await page.reload();
     await expect(page.getByText(/Meet the Builders/)).toBeVisible();
@@ -138,4 +145,36 @@ test('mobile saved-home warning opens the full official instructions and logout 
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
   await expect(page.getByTitle('Account', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Admin Panel')).toHaveCount(0);
+});
+
+test('public links update metadata and share archive prefetch with navigation', async ({ page }) => {
+  await setup(page);
+  const apiCalls: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/')) apiCalls.push(path);
+  });
+  await page.goto('/');
+  const canonical = page.locator('link[rel=canonical]');
+  await expect(canonical).toHaveAttribute('href', 'https://weather-analytics-kappa.vercel.app/');
+  const nav = page.getByRole('navigation');
+  await nav.locator('a[href="/team"]').click();
+  await expect(page).toHaveTitle(/Meet the Team/);
+  const schema = page.locator('script[type="application/ld+json"]');
+  await expect(schema).toHaveCount(1);
+  expect(JSON.parse((await schema.textContent())!)['@type']).toBe('AboutPage');
+  await expect(canonical).toHaveAttribute('href', /\/team$/);
+  expect(apiCalls).not.toContain('/api/health');
+  expect(apiCalls).not.toContain('/api/past/archive');
+  await nav.locator('a[href="/past"]').hover();
+  await nav.locator('a[href="/past"]').click();
+  await expect(page.getByText(/Indian Historical Disaster Intelligence Archive/)).toBeVisible();
+  await expect(canonical).toHaveAttribute('href', /\/past$/);
+  expect(apiCalls.filter(path => path === '/api/past/archive')).toHaveLength(1);
+  await page.goBack();
+  await expect(canonical).toHaveAttribute('href', /\/team$/);
+  await page.goto('/profile');
+  await expect(page.locator('meta[name=robots]')).toHaveAttribute('content', /noindex/);
+  await expect(canonical).toHaveCount(0);
+  await expect(schema).toHaveCount(0);
 });

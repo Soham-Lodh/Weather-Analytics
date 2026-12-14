@@ -210,7 +210,7 @@ export async function embedAndStoreEvent(eventId: string, text: string): Promise
   try {
     await supabaseRest('event_embeddings?on_conflict=event_id', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
         event_id: eventId,
         embedding: JSON.stringify(embedding),
@@ -248,7 +248,7 @@ export async function embedAndStoreSourceObservation(observationId: string, text
   try {
     await supabaseRest('source_embeddings?on_conflict=observation_id', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
         observation_id: observationId,
         embedding: JSON.stringify(embedding),
