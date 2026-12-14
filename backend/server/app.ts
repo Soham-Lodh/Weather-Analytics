@@ -38,6 +38,7 @@ function corsMiddleware(req: Request, res: Response, next: NextFunction) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Expose-Headers', 'ETag');
   } else if (origin) {
     // Origin not allowlisted: do not reflect it. The browser blocks the response.
     if (req.method === 'OPTIONS') {

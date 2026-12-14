@@ -33,6 +33,7 @@ interface AdminPastEventRow {
 }
 
 interface AdminReportRow {
+  verification_phase?: string;
   id: string; user_id: string; report_text: string; reported_category: string; status: string;
   verification_score: number; verification_reason: string; linked_event_id: string | null; reported_at: string;
 }
@@ -722,7 +723,7 @@ const loadAll = useCallback(async (options?: { silent?: boolean; eventType?: str
           columns={[
             { key: 'text', label: 'Report', className: 'max-w-[320px]', render: (row) => <span className="block truncate" title={row.report_text}>{row.report_text}</span> },
             { key: 'category', label: 'Category', render: (row) => <span className="text-xs text-[#747F8D]">{row.reported_category}</span> },
-            { key: 'status', label: 'Status', render: (row) => <StatusBadge tone={row.status === 'VERIFIED' ? 'success' : row.status === 'REJECTED' ? 'danger' : 'warning'}>{row.status}</StatusBadge> },
+            { key: 'status', label: 'Status', render: (row) => <StatusBadge tone={row.status === 'VERIFIED' ? 'success' : row.status === 'REJECTED' ? 'danger' : 'warning'}>{row.verification_phase?.replaceAll('_', ' ') || row.status}</StatusBadge> },
             { key: 'score', label: 'Score', render: (row) => <span className="text-xs tabular-nums">{Math.round((row.verification_score || 0) * 100)}%</span> },
             { key: 'linked', label: 'Linked Event', render: (row) => row.linked_event_id
               ? <span className="text-[11px] font-mono text-[#747F8D]">{row.linked_event_id.slice(0, 8)}…</span>

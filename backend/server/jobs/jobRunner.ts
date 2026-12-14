@@ -10,7 +10,7 @@ export type JobType =
   | 'backfill'
   | 'past_discovery';
 
-export type JobStatus = 'RUNNING' | 'COMPLETED' | 'FAILED' | 'PARTIAL';
+export type JobStatus = 'SKIPPED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'PARTIAL';
 
 export interface JobResult {
   jobType: JobType;
@@ -60,7 +60,8 @@ export async function finishJobRun(
       }),
     });
   } catch (err) {
-    console.warn(`Failed to finish job run ${runId}:`, (err as Error).message);
+    console.warn(`Failed to finish job run ${runId}:`, safeJobError(err));
+    if (metadata?.durationMs != null) throw err;
   }
 }
 
@@ -100,7 +101,7 @@ export async function recordSourceHealth(
     if (params.recordsReceived !== undefined) payload.records_received = params.recordsReceived;
     if (params.recordsAccepted !== undefined) payload.records_accepted = params.recordsAccepted;
     if (params.recordsRejected !== undefined) payload.records_rejected = params.recordsRejected;
-    if (params.errorMessage) payload.message = params.errorMessage.slice(0, 1000);
+    payload.message = params.errorMessage?.slice(0, 500) || null;
 
     await supabaseRest('source_health?on_conflict=source_id', {
       method: 'POST',
@@ -119,4 +120,41 @@ export async function recordSourceHealth(
   } catch (err) {
     console.warn(`Failed to record source health for ${sourceKey}:`, (err as Error).message);
   }
+}
+
+// One database-backed lease per worker, shared by Render, Actions and admins.
+export async function runPresentJob(jobType: JobType, work: () => Promise<JobResult>): Promise<JobResult> {
+  const id = crypto.randomUUID();
+  const started = Date.now();
+  const empty: JobResult = { jobType, status: 'COMPLETED', recordsProcessed: 0, recordsCreated: 0, recordsUpdated: 0, recordsRejected: 0 };
+  const claimed = await supabaseRest<boolean>('rpc/claim_present_job', {
+    method: 'POST', body: JSON.stringify({ p_job: jobType, p_id: id }),
+  });
+  if (!claimed) return { ...empty, status: 'SKIPPED' };
+  const heartbeat = setInterval(() => {
+    void supabaseRest(`job_runs?id=eq.${id}&status=eq.RUNNING`, {
+      method: 'PATCH', body: JSON.stringify({ lease_until: new Date(Date.now() + 180000).toISOString() }),
+    }).catch(() => console.warn('[lease] heartbeat failed', jobType));
+  }, 45000);
+  heartbeat.unref();
+  let result: JobResult;
+  try {
+    result = await work();
+  } catch (err) {
+    result = { ...empty, status: 'FAILED', errorMessage: safeJobError(err) };
+  } finally {
+    clearInterval(heartbeat);
+  }
+  const durationMs = Date.now() - started;
+  console.info(JSON.stringify({ ...result, durationMs }));
+  await finishJobRun(id, result, { durationMs, ...(jobType === 'notification' ? {
+    attempts: result.recordsCreated + result.recordsRejected,
+    sent: result.recordsCreated, failed: result.recordsRejected,
+  } : {}) });
+  return result;
+}
+
+export function safeJobError(err: unknown): string {
+  const msg = (err as Error)?.message || 'Worker error';
+  return msg.split(/: \{|DETAIL:|details":/i)[0].slice(0, 160);
 }

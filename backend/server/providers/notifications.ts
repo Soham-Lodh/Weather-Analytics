@@ -315,89 +315,50 @@ export async function recordNotification(params: {
   send?: () => Promise<void>;
 }): Promise<NotificationOutcome> {
   try {
-    const existing = await supabaseRest<Array<{ id: string; status: string }>>(
-      `notifications?dedupe_key=eq.${encodeURIComponent(params.dedupeKey)}&select=id,status&limit=1`,
-      { method: 'GET' },
+    const [existing] = await supabaseRest<Array<{ id: string; status: string; attempt_count: number }>>(
+      `notifications?dedupe_key=eq.${encodeURIComponent(params.dedupeKey)}&select=id,status,attempt_count&limit=1`,
     );
-
-    if (existing[0]) {
-      if (existing[0].status === 'FAILED' && params.send) {
-        // Retry a previously failed send exactly once per run.
-        await supabaseRest(`notifications?id=eq.${existing[0].id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: 'SENDING' }),
-        });
-        try {
-          await params.send();
-          await supabaseRest(`notifications?id=eq.${existing[0].id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ status: 'SENT', sent_at: new Date().toISOString(), error_message: null }),
-          });
-          return 'created';
-        } catch (err) {
-          await supabaseRest(`notifications?id=eq.${existing[0].id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ status: 'FAILED', error_message: (err as Error).message.slice(0, 500) }),
-          });
-          return 'failed';
-        }
-      }
-      await supabaseRest(`notifications?id=eq.${existing[0].id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: 'DEDUPLICATED' }),
-      }).catch(() => undefined);
-      return 'deduplicated';
-    }
-
-    // Idempotent by dedupe_key — one notification per (user, event, channel).
-    const rows = await supabaseRest<Array<{ id: string }>>('notifications?on_conflict=dedupe_key', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
-      body: JSON.stringify({
-        user_id: params.userId,
-        event_id: params.eventId,
-        channel: params.channel,
-        status: params.send ? 'QUEUED' : 'SENT',
-        reason: params.reason.slice(0, 500),
-        dedupe_key: params.dedupeKey,
-        sent_at: params.send ? null : new Date().toISOString(),
-      }),
-    });
-
-    const rowId = rows[0]?.id;
-    if (!rowId) {
-      // Lost an insert race (ignore-duplicates suppressed representation).
-      const raced = await supabaseRest<Array<{ id: string; status: string }>>(
-        `notifications?dedupe_key=eq.${encodeURIComponent(params.dedupeKey)}&select=id,status&limit=1`,
-        { method: 'GET' },
+    let rowId: string;
+    if (existing) {
+      if (!params.send || existing.status !== 'FAILED' || existing.attempt_count >= 3) return 'deduplicated';
+      const [claimed] = await supabaseRest<Array<{ id: string }>>(
+        `notifications?id=eq.${existing.id}&status=eq.FAILED&attempt_count=eq.${existing.attempt_count}&select=id`,
+        { method: 'PATCH', body: JSON.stringify({ status: 'SENDING', attempt_count: existing.attempt_count + 1 }) },
       );
-      return raced[0] ? 'deduplicated' : 'failed';
+      if (!claimed) return 'deduplicated';
+      rowId = claimed.id;
+    } else {
+      const [row] = await supabaseRest<Array<{ id: string }>>('notifications?on_conflict=dedupe_key', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+        body: JSON.stringify({
+          user_id: params.userId, event_id: params.eventId, channel: params.channel,
+          status: params.send ? 'SENDING' : 'SENT', reason: params.reason.slice(0, 500),
+          dedupe_key: params.dedupeKey, sent_at: params.send ? null : new Date().toISOString(),
+        }),
+      });
+      if (!row) return 'deduplicated';
+      rowId = row.id;
     }
-
-    if (params.send && rowId) {
+    if (!params.send) return 'created';
+    try {
+      await params.send();
+    } catch (err) {
       await supabaseRest(`notifications?id=eq.${rowId}`, {
         method: 'PATCH',
-        body: JSON.stringify({ status: 'SENDING' }),
-      }).catch(() => undefined);
-      try {
-        await params.send();
-        await supabaseRest(`notifications?id=eq.${rowId}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: 'SENT', sent_at: new Date().toISOString() }),
-        });
-        return 'created';
-      } catch (err) {
-        await supabaseRest(`notifications?id=eq.${rowId}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: 'FAILED', error_message: (err as Error).message.slice(0, 500) }),
-        });
-        return 'failed';
-      }
+        body: JSON.stringify({ status: 'FAILED', error_message: (err as Error).message.slice(0, 500) }),
+      });
+      return 'failed';
     }
-
+    // If acknowledgement storage fails, leave SENDING for operator review.
+    // Retrying an already accepted provider request could warn someone twice.
+    await supabaseRest(`notifications?id=eq.${rowId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'SENT', sent_at: new Date().toISOString(), error_message: null }),
+    });
     return 'created';
   } catch (err) {
-    console.warn('recordNotification failed:', (err as Error).message);
+    console.warn('recordNotification failed:', (err as Error).name);
     return 'failed';
   }
 }

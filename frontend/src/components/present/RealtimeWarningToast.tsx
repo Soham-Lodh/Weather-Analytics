@@ -21,34 +21,34 @@ export const RealtimeWarningToast: React.FC<RealtimeWarningToastProps> = ({
 
   // Re-open if a new critical alert appears
   useEffect(() => {
-    if (topRelevance && topRelevance.alert.id !== dismissedId) {
+    if (topRelevance && topRelevance.alert.identifier + ':' + topRelevance.alert.severity !== dismissedId) {
       setIsDismissed(false);
     }
-  }, [topRelevance?.alert.id, dismissedId]);
+  }, [topRelevance?.alert.identifier, topRelevance?.alert.severity, dismissedId]);
 
   if (!topRelevance || isDismissed) return null;
   if (!topRelevance.isInsideBoundary) return null;
-  if (topRelevance.status !== 'CRITICAL' && topRelevance.status !== 'HIGH_PRIORITY') return null;
+  if (!['CRITICAL', 'HIGH_PRIORITY', 'WARNING'].includes(topRelevance.status)) return null;
 
   const alert = topRelevance.alert;
 
   const handleDismiss = () => {
     setIsDismissed(true);
-    setDismissedId(alert.id);
+    setDismissedId(alert.identifier + ':' + alert.severity);
   };
 
   return (
     <div className="fixed bottom-5 right-5 z-40 max-w-md w-[calc(100vw-40px)] sm:w-96 rounded-2xl bg-white border border-rose-200 shadow-2xl p-4 animate-in slide-in-from-bottom-5 duration-300 ring-1 ring-rose-100">
       <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
             <BellRing className="w-4 h-4" />
           </div>
           <div>
             <span className="text-[10px] font-bold uppercase tracking-wider text-rose-600 block font-mono">
-              OFFICIAL EMERGENCY WARNING
+              {alert.feedOrigin === 'NDMA_SACHET_LIVE' ? 'SACHET WARNING' : 'NEARBY ALERT'}
             </span>
-            <h4 className="font-bold text-sm text-slate-900 leading-tight truncate max-w-[200px]">
+            <h4 className="font-bold text-sm text-slate-900 leading-tight truncate max-w-[145px] sm:max-w-[200px]">
               {alert.event}
             </h4>
           </div>
@@ -67,9 +67,9 @@ export const RealtimeWarningToast: React.FC<RealtimeWarningToastProps> = ({
       {/* Proximity & Why it matters */}
       <div className="my-2.5 space-y-1">
         <div className="flex items-center gap-2 text-xs">
-          <span className="font-semibold text-slate-800">{alert.areaDesc}</span>
+          <span className="font-semibold text-slate-800 break-words min-w-0 line-clamp-3">{alert.areaDesc}</span>
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
-            {topRelevance.distanceKm === 0 ? 'Inside Polygon' : `${topRelevance.distanceKm} km away`}
+            {topRelevance.distanceKm === 0 ? 'At your location' : `${topRelevance.distanceKm} km away`}
           </span>
         </div>
         <p className="text-xs text-slate-600 line-clamp-2 leading-relaxed">

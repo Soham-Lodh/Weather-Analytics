@@ -1,13 +1,16 @@
-import { getConfiguredSourceAdapters, type RawObservation } from '../ingestion/sourceAdapters';
-import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
+import { persistSachetBatch } from '../ingestion/sachetEvents';
+import type { SachetAlert } from '../types/disaster';
+import { cache } from '../lib/cache';
+import { getConfiguredSourceAdapters, SachetCapAdapter, type RawObservation } from '../ingestion/sourceAdapters';
+import { readPages, supabaseRest, isSupabaseConfigured } from '../db/supabase';
 import { contentHash } from '../lib/contentHash';
 import { geocodeLocation, extractLocationsFromText, INDIAN_STATE_CENTROIDS } from '../lib/geocoding';
 import { resolveSource, type SourceKey } from '../lib/sourceRegistry';
 import { translateToEnglish, isMostlyLatinText } from '../lib/translation';
 import { findBestCorrelation, CORRELATION_MATCH_THRESHOLD, type CorrelationCandidate } from '../lib/correlation';
 import { verificationFromSignals, type VerificationStatus } from '../lib/verification';
-import { upsertSearchDocument, embedAndStoreEvent, embedAndStoreSourceObservation, embedAndStoreSearchDocument } from '../lib/searchRetrieval';
-import { startJobRun, finishJobRun, recordSourceHealth, type JobResult } from './jobRunner';
+import { upsertSearchDocument } from '../lib/searchRetrieval';
+import { runPresentJob, safeJobError, recordSourceHealth, type JobResult } from './jobRunner';
 
 interface NormalizedObservation {
   rawPayloadJson?: unknown;
@@ -120,9 +123,7 @@ async function normalizeObservation(
     return null;
   }
 
-  // ---- Language normalization: translate non-English content to English so    // the whole store (and every downstream surface) stays English. If the
-    // translator is unavailable, non-Latin content is dropped rather than
-    // stored in a mixed-language corpus.
+  // Language normalization applies only to supplemental news.
   if (!isMostlyLatinText(`${title} ${description}`)) {
     const translated = await translateToEnglish(`${title}\n${description}`.slice(0, 4000));
     if (!translated) return null;
@@ -130,8 +131,9 @@ async function normalizeObservation(
     title = t.trim() || title;
     description = rest.join('\n').trim() || description;
   }
-  const locationText = raw.locationText || description.slice(0, 400);
-  const { city, district, state } = extractLocationsFromText(locationText);
+  const locationText = raw.locationText || `${title} ${description}`.slice(0, 400);
+  const { city: candidate, district, state } = extractLocationsFromText(locationText);
+  const city = candidate?.toLowerCase() === state?.toLowerCase() ? undefined : candidate;
   const eventType = raw.eventCategory && raw.eventCategory !== 'Met' && raw.eventCategory !== 'Safety'
     ? raw.eventCategory
     : inferEventType(`${title} ${description}`);
@@ -150,8 +152,9 @@ async function normalizeObservation(
   }
 
   if (lat === undefined || lng === undefined) {
-    const geocoded = await geocodeLocation(locationText);
-    if (geocoded && geocoded.country === 'India') {
+    const place = [city, district, state].filter(Boolean).join(', ');
+    const geocoded = place && (city || district) ? await geocodeLocation(place + ', India') : null;
+    if (geocoded && geocoded.confidence >= 0.5 && geocoded.country === 'India') {
       lat = geocoded.lat;
       lng = geocoded.lng;
       // Cross-check: a geocoded state that contradicts the text-derived state      // means ambiguous/incorrect resolution — drop the coordinates rather      // than draw a mismatched point on the map.
@@ -209,7 +212,10 @@ async function isDuplicateObservation(obs: NormalizedObservation): Promise<boole
     `source_observations?and=(source_id.eq.${obs.sourceId},content_hash.eq.${obs.contentHash})&select=id&limit=1`,
     { method: 'GET' },
   ).catch(() => []);
-  if (bySourceHash.length > 0) return true;
+  if (bySourceHash.length > 0) {
+    const linked = await supabaseRest<{event_id:string}[]>(`event_sources?source_observation_id=eq.${bySourceHash[0].id}&select=event_id&limit=1`);
+    return linked.length > 0;
+  }
 
   if (obs.externalId) {
     const byExternal = await supabaseRest<Array<{ id: string }>>(
@@ -223,10 +229,7 @@ async function isDuplicateObservation(obs: NormalizedObservation): Promise<boole
 }
 
 async function loadCorrelationCandidates(): Promise<CorrelationCandidate[]> {
-  return supabaseRest<CorrelationCandidate[]>(
-    `active_canonical_events?select=id,title,event_type,state,district,latitude,longitude,last_observed_at,started_at&limit=100`,
-    { method: 'GET' },
-  ).catch(() => []);
+  return readPages<CorrelationCandidate>('present_candidates?select=*&order=last_observed_at.desc,id.asc');
 }
 
 async function storeObservation(obs: NormalizedObservation): Promise<string | null> {
@@ -264,7 +267,7 @@ async function storeObservation(obs: NormalizedObservation): Promise<string | nu
     ).catch(() => []);
     return existing[0]?.id || null;
   } catch (err) {
-    console.warn('Failed to store observation:', (err as Error).message);
+    console.warn('Failed to store observation:', safeJobError(err));
     return null;
   }
 }
@@ -281,13 +284,13 @@ async function linkEventToObservation(
     method: 'POST',
     headers: { Prefer: 'resolution=ignore-duplicates' },
     body: JSON.stringify({ event_id: eventId, observation_id: observationId, match_score: matchScore, relationship }),
-  }).catch((err: unknown) => console.warn('event_observations link failed:', (err as Error).message));
+  });
 
   await supabaseRest('event_sources?on_conflict=event_id,source_id,source_observation_id', {
     method: 'POST',
     headers: { Prefer: 'resolution=ignore-duplicates' },
     body: JSON.stringify({ event_id: eventId, source_id: sourceId, source_observation_id: observationId, citation_id: citationId }),
-  }).catch((err: unknown) => console.warn('event_sources link failed:', (err as Error).message));
+  });
 }
 
 async function createCanonicalEvent(obs: NormalizedObservation, observationId: string): Promise<string | null> {
@@ -326,9 +329,9 @@ async function createCanonicalEvent(obs: NormalizedObservation, observationId: s
           geometry: geometryWkt,
           centroid: geometryWkt,
           started_at: obs.publishedAt,
-          last_observed_at: now,
+          last_observed_at: obs.publishedAt,
           last_verified_at: now,
-          present_until: new Date(Date.now() + 36 * 3600 * 1000).toISOString(),
+          present_until: new Date(Date.parse(obs.publishedAt) + 72 * 3600 * 1000).toISOString(),
           verification_status: verification.status,
           verification_score: verification.score,
           verification_method: 'SOURCE_WEIGHTED',
@@ -352,25 +355,30 @@ async function createCanonicalEvent(obs: NormalizedObservation, observationId: s
     await linkEventToObservation(eventId, observationId, obs.sourceId, 1.0, 'CREATE_NEW', `S1-${observationId.slice(0, 8)}`);
     return eventId;
   } catch (err) {
-    console.warn('Failed to upsert canonical event:', (err as Error).message);
+    console.warn('Failed to upsert canonical event:', safeJobError(err));
     return null;
   }
 }
 
 async function attachToEvent(obs: NormalizedObservation, observationId: string, eventId: string, matchScore: number): Promise<void> {
-  const now = new Date().toISOString();
-  await supabaseRest(`canonical_events?id=eq.${eventId}`, {
+  await supabaseRest(`canonical_events?id=eq.${eventId}&verification_method=eq.SOURCE_WEIGHTED&last_observed_at=lt.${encodeURIComponent(obs.publishedAt)}`, {
     method: 'PATCH',
     body: JSON.stringify({
-      last_observed_at: now,
+      last_observed_at: obs.publishedAt,
+      present_until: new Date(Date.parse(obs.publishedAt) + 72 * 3600000).toISOString(),
       status: 'UPDATING',
     }),
-  }).catch(() => undefined);
+  });
 
   await linkEventToObservation(eventId, observationId, obs.sourceId, matchScore, 'CORRELATED_UPDATE', `S-${observationId.slice(0, 8)}`);
 }
 
-export async function runIngestionJob(): Promise<JobResult> {
+let inFlight: Promise<JobResult> | undefined;
+export function runIngestionJob(): Promise<JobResult> {
+  return inFlight ??= runPresentJob('ingestion', ingest).finally(() => { inFlight = undefined; });
+}
+
+async function ingest(): Promise<JobResult> {
   const result: JobResult = {
     jobType: 'ingestion',
     status: 'COMPLETED',
@@ -386,9 +394,8 @@ export async function runIngestionJob(): Promise<JobResult> {
     return result;
   }
 
-  const runId = await startJobRun('ingestion');
   const adapters = getConfiguredSourceAdapters();
-  const correlationCandidates = await loadCorrelationCandidates();
+  let correlationCandidates: CorrelationCandidate[] | undefined;
 
   for (const adapter of adapters) {
     const startedAt = Date.now();
@@ -398,11 +405,56 @@ export async function runIngestionJob(): Promise<JobResult> {
     let errorMessage: string | undefined;
 
     try {
+      if (adapter.type === 'OFFICIAL' ? process.env.SOURCE_SACHET_ENABLED === 'false' : process.env.SOURCE_GOOGLE_NEWS_ENABLED === 'false') {
+        await recordSourceHealth(adapter.sourceKey, { status: 'DISABLED' });
+        continue;
+      }
       const sourceDef = await resolveSource(adapter.sourceKey);
       const rawObservations = await adapter.fetchRecent();
       recordsReceived = rawObservations.length;
 
-      for (const raw of rawObservations) {
+      if (adapter instanceof SachetCapAdapter) {
+        result.recordsProcessed += recordsReceived;
+        for (let i = 0; i < recordsReceived;) {
+          // Large CAP boundaries can exceed the request budget long before 100 rows.
+          const batch: RawObservation[] = [];
+          let bytes = 0;
+          while (i < recordsReceived && batch.length < 100) {
+            const size = Buffer.byteLength(JSON.stringify(rawObservations[i].rawPayload));
+            if (batch.length && bytes + size > 3000000) break;
+            bytes += size;
+            batch.push(rawObservations[i++]);
+          }
+          const created = await persistSachetBatch(batch.map(r => r.rawPayload as SachetAlert), sourceDef.id, batch[0].retrievedAt);
+          recordsAccepted += batch.length;
+          result.recordsCreated += created;
+          result.recordsUpdated += batch.length - created;
+        }
+        const feed = adapter.snapshot;
+        if (feed) {
+          const retired = await supabaseRest<number>('rpc/retire_sachet', {
+            method: 'POST', body: JSON.stringify({
+              p_seen: feed.complete ? rawObservations.map(a => 'sachet-' + a.externalId) : null,
+              p_cancelled: feed.cancelled.map(id => 'sachet-' + id), p_at: feed.lastUpdated,
+            }),
+          });
+          result.recordsUpdated += retired;
+          cache.invalidate('present');
+        }
+      }
+      // Resolve already-linked Google News IDs before doing any geocoding.
+      const news = adapter instanceof SachetCapAdapter ? [] : rawObservations;
+      const linked = news.length ? await supabaseRest<Array<{external_id:string}>>(
+        `source_observations?source_id=eq.${sourceDef.id}&external_id=in.(${news.map(r => r.externalId).join(',')})&select=external_id,event_sources!inner(event_id)`,
+      ) : [];
+      const known = new Set(linked.map(r => r.external_id));
+      for (const raw of news) {
+        if (known.has(raw.externalId)) {
+          result.recordsProcessed++;
+          recordsAccepted++;
+          continue;
+        }
+        correlationCandidates ??= await loadCorrelationCandidates();
         result.recordsProcessed++;
         const obs = await normalizeObservation(raw, {
           id: sourceDef.id,
@@ -410,15 +462,14 @@ export async function runIngestionJob(): Promise<JobResult> {
           trustWeight: sourceDef.trust_weight,
         });
         if (!obs) {
-          // Rejected by the India-relevance gate or language normalization.
+          console.info(JSON.stringify({ source: adapter.sourceKey, id: raw.externalId, rejected: 'India or translation gate' }));
           recordsRejected++;
           result.recordsRejected++;
           continue;
         }
 
         if (await isDuplicateObservation(obs)) {
-          recordsRejected++;
-          result.recordsRejected++;
+          recordsAccepted++;
           continue;
         }
 
@@ -426,14 +477,18 @@ export async function runIngestionJob(): Promise<JobResult> {
         if (!observationId) {
           recordsRejected++;
           result.recordsRejected++;
-          continue;
+          throw new Error('Failed to persist news observation');
         }
 
         recordsAccepted++;
 
         // Search for existing correlated canonical event
         const bestMatch = findBestCorrelation(
-          correlationCandidates,
+          correlationCandidates.filter(c => c.event_type === obs.eventType && obs.eventType !== 'General Alert' &&
+            ((c.district && obs.district && c.district.toLowerCase() === obs.district.toLowerCase()) ||
+             (c.city && obs.city && c.city.toLowerCase() === obs.city.toLowerCase()) ||
+             (c.latitude != null && c.longitude != null && obs.lat != null && obs.lng != null &&
+              haversineKmApprox(c.latitude, c.longitude, obs.lat, obs.lng) < 20 && (obs.city || obs.district)))),
           {
             title: obs.title,
             eventType: obs.eventType,
@@ -456,6 +511,7 @@ export async function runIngestionJob(): Promise<JobResult> {
               id: newEventId,
               title: obs.title,
               event_type: obs.eventType,
+              city: obs.city ?? null,
               state: obs.state ?? null,
               district: obs.district ?? null,
               latitude: obs.lat ?? null,
@@ -464,24 +520,24 @@ export async function runIngestionJob(): Promise<JobResult> {
               started_at: obs.publishedAt,
             });
 
-            // Persist search document and embedding
-            const docId = await upsertSearchDocument({
+            // The embedding worker handles vectors off the ingestion path.
+            await upsertSearchDocument({
               documentType: 'canonical_event',
               eventId: newEventId,
               title: obs.title,
               content: `${obs.title}\n\n${obs.description}`,
               sourceUrl: obs.sourceUrl || null,
             });
-            if (docId) {
-              await embedAndStoreSearchDocument(docId, `${obs.title} ${obs.description}`);
-            }
-            await embedAndStoreEvent(newEventId, `${obs.title} ${obs.description}`);
+          } else {
+            throw new Error('Canonical event could not be persisted');
           }
         }
-        await embedAndStoreSourceObservation(observationId, `${obs.title} ${obs.description}`);
       }
 
-      const healthStatus: 'UP' | 'DEGRADED' = recordsAccepted > 0 || recordsReceived === 0 ? 'UP' : 'DEGRADED';
+      console.info(JSON.stringify({ stage: 'ingestion', source: adapter.sourceKey, recordsReceived, recordsAccepted,
+        recordsRejected, durationMs: Date.now() - startedAt }));
+      const partial = adapter instanceof SachetCapAdapter && !adapter.snapshot?.complete;
+      const healthStatus = partial ? 'DEGRADED' : 'UP';
       await recordSourceHealth(adapter.sourceKey, {
         latencyMs: Date.now() - startedAt,
         recordsReceived,
@@ -492,7 +548,9 @@ export async function runIngestionJob(): Promise<JobResult> {
       });
       if (healthStatus === 'DEGRADED' && result.status === 'COMPLETED') result.status = 'PARTIAL';
     } catch (err) {
-      errorMessage = (err as Error).message;
+      errorMessage = safeJobError(err);
+      console.warn('[ingest]', adapter.sourceKey, errorMessage);
+      result.errorMessage ??= adapter.sourceKey + ': ' + errorMessage;
       try {
         await recordSourceHealth(adapter.sourceKey, {
           latencyMs: Date.now() - startedAt,
@@ -508,9 +566,7 @@ export async function runIngestionJob(): Promise<JobResult> {
     }
   }
 
-  if (runId) {
-    await finishJobRun(runId, result);
-  }
+  if (result.recordsCreated || result.recordsUpdated) cache.invalidate('present');
 
   return result;
 }

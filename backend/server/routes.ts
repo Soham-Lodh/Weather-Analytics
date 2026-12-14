@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { createHash } from 'node:crypto';
 import multer from 'multer';
+import { severityValue } from './lib/verification';
 import { getSachetAlerts } from './sachet';
 import { searchGoogleNews } from './googleNews';
 import {
@@ -48,7 +49,7 @@ import {
 } from './lib/evidenceUtils';
 import { isIndiaRelevantEvidence } from './lib/researchOrchestrator';
 import { SEARCH_SIMILARITY_THRESHOLD, ALERT_DEFAULT_RADIUS_KM, ALERT_MAX_RADIUS_KM } from './lib/platformConfig';
-import { buildProximityAlerts, type ProximityAlertEventInput } from './lib/proximityAlerts';
+import { buildProximityAlerts } from './lib/proximityAlerts';
 import {
   badRequest,
   forbidden,
@@ -414,18 +415,17 @@ function queryMatchesBundle(query: string, bundle: EvidenceBundle): boolean {
 // Public event surfaces (Present)
 // ---------------------------------------------------------------------------
 
+async function presentEvents(): Promise<CanonicalEventListResponse> {
+  const cached = cache.get<CanonicalEventListResponse>('present', 'active:list');
+  const result = cached ?? await listActiveCanonicalEvents();
+  if (!cached) cache.set('present', 'active:list', result, Math.min(cache.getTTL('present'), 45));
+  const items = result.items.filter(e => !e.presentUntil || Date.parse(e.presentUntil) > Date.now());
+  return { ...result, items, count: items.length };
+}
+
 router.get('/events/active', async (req: Request, res: Response) => {
   try {
-    // Server-side micro-cache: the Present page polls this endpoint every 60s
-    // per client; the upstream view query runs at most once per minute total.
-    const cached = cache.get<CanonicalEventListResponse>('present', 'active:list');
-    if (cached) {
-      applyActiveEventsCaching(res, req, cached);
-      return;
-    }
-    const result = await listActiveCanonicalEvents();
-    cache.set('present', 'active:list', result, cache.getTTL('present'));
-    applyActiveEventsCaching(res, req, result);
+    applyActiveEventsCaching(res, req, await presentEvents());
   } catch (error) {
     sendError(res, error);
   }
@@ -437,7 +437,7 @@ router.get('/events/active', async (req: Request, res: Response) => {
  * client already holds the current version (pollers send If-None-Match).
  */
 function applyActiveEventsCaching(res: Response, req: Request, result: CanonicalEventListResponse): void {
-  res.setHeader('Cache-Control', 'public, max-age=60');
+  res.setHeader('Cache-Control', 'public, no-cache');
   const etag = `"${createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 32)}"`;
   res.setHeader('ETag', etag);
   if (req.headers['if-none-match'] === etag) {
@@ -496,7 +496,6 @@ router.get('/events/nearby-alerts', optionalAuth, async (req: Request, res: Resp
       throw badRequest('lat and lng must be valid WGS84 coordinates');
     }
 
-    if (!isSupabaseConfigured()) throw unavailable('Database not configured');
     if (!req.user && (lat === undefined || lng === undefined)) {
       throw badRequest('lat and lng are required for guest proximity checks');
     }
@@ -507,19 +506,20 @@ router.get('/events/nearby-alerts', optionalAuth, async (req: Request, res: Resp
     let userLat = lat;
     let userLng = lng;
     let radiusKm = requestedRadiusKm ?? ALERT_DEFAULT_RADIUS_KM;
+    let minimumSeverity = 'Moderate';
 
     if (req.user) {
       // Saved home location is authoritative for registered users.
-      const homeLocations = await supabaseRest<Array<{ latitude: number | null; longitude: number | null }>>(
+      const homeLocations = await supabaseRest<Array<{ location_type: string; latitude: number | null; longitude: number | null }>>(
         'rpc/user_locations_geo',
         {
           method: 'POST',
           body: JSON.stringify({ p_user_id: req.user.id }),
           headers: { select: 'id,latitude,longitude' },
         },
-      ).catch(() => [] as Array<{ latitude: number | null; longitude: number | null }>);
-      const home = homeLocations.find((loc) => loc.latitude != null && loc.longitude != null);
-      if (home) {
+      );
+      const home = homeLocations.find((loc) => 'location_type' in loc && loc.location_type === 'HOME' && loc.latitude != null && loc.longitude != null);
+      if (home && !(req.query.custom === 'true' && lat !== undefined && lng !== undefined)) {
         userLat = Number(home.latitude);
         userLng = Number(home.longitude);
         source = 'home_location';
@@ -536,12 +536,18 @@ router.get('/events/nearby-alerts', optionalAuth, async (req: Request, res: Resp
         return;
       }
       // Respect the subscription radius when the caller did not send one.
-      const subs = await supabaseRest<Array<{ nearby_radius_km: number }>>(
-        `subscriptions?user_id=eq.${encodeURIComponent(req.user.id)}&select=nearby_radius_km&limit=1`,
+      const subs = await supabaseRest<Array<{ nearby_radius_km: number; severity_threshold: string; push_enabled: boolean }>>(
+        `subscriptions?user_id=eq.${encodeURIComponent(req.user.id)}&select=nearby_radius_km,severity_threshold,push_enabled&limit=1`,
         { method: 'GET' },
-      ).catch(() => [] as Array<{ nearby_radius_km: number }>);
-      if (requestedRadiusKm === undefined && subs[0]?.nearby_radius_km) {
-        radiusKm = Math.max(1, Math.min(Number(subs[0].nearby_radius_km) || ALERT_DEFAULT_RADIUS_KM, ALERT_MAX_RADIUS_KM));
+      );
+      if (subs[0]?.push_enabled === false) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.json({ alerts: [], count: 0, location: { source }, databaseReachable: true, evaluatedAt: new Date().toISOString() });
+        return;
+      }
+      minimumSeverity = subs[0]?.severity_threshold || minimumSeverity;
+      if (subs[0]?.nearby_radius_km) {
+        radiusKm = Math.max(1, Math.min(Number(subs[0].nearby_radius_km) || ALERT_DEFAULT_RADIUS_KM, requestedRadiusKm ?? ALERT_MAX_RADIUS_KM, ALERT_MAX_RADIUS_KM));
       }
     }
 
@@ -549,56 +555,17 @@ router.get('/events/nearby-alerts', optionalAuth, async (req: Request, res: Resp
       throw badRequest('A valid location is required');
     }
 
-    // Candidate set: PostGIS pre-filter at the widest relevant radius. Category
-    // radii (up to 250 km for earthquakes) can exceed the user's personal cap,
-    // so fetch at the union and let the alert engine apply exact per-category
-    // radii. The RPC clamps at 500 km, matching ALERT_MAX_RADIUS_KM <= 500.
-    const fetchRadiusKm = Math.max(
-      Math.min(Number(radiusKm) || ALERT_DEFAULT_RADIUS_KM, ALERT_MAX_RADIUS_KM),
-      250,
-    );
-    const candidates = await nearbyEvents(userLat, userLng, fetchRadiusKm);
-
-    const alertInputs = await Promise.all(
-      candidates.map(async (hit) => {
-        const rows = await supabaseRest<Array<Record<string, unknown>>>(
-          `canonical_events?id=eq.${hit.event_id}&select=id,event_key,title,event_type,status,severity,description,instruction,location_name,state,started_at,last_observed_at,present_until,verification_status,verification_score,verification_method,verification_reason&limit=1`,
-          { method: 'GET' },
-        ).catch(() => [] as Array<Record<string, unknown>>);
-        const row = rows[0];
-        if (!row) return null;
-        return {
-          id: String(row.id),
-          eventKey: (row.event_key as string) || null,
-          title: String(row.title || ''),
-          eventType: String(row.event_type || 'General Alert'),
-          status: (row.status as string) || null,
-          severity: (row.severity as string) || null,
-          description: (row.description as string) || null,
-          instruction: (row.instruction as string) || null,
-          locationName: (row.location_name as string) || hit.location_name || null,
-          state: (row.state as string) || hit.state || null,
-          latitude: hit.latitude,
-          longitude: hit.longitude,
-          presentUntil: (row.present_until as string) || null,
-          startedAt: (row.started_at as string) || null,
-          lastObservedAt: (row.last_observed_at as string) || null,
-          verificationStatus: (row.verification_status as string) || null,
-          verificationScore: Number(row.verification_score || 0),
-          verificationMethod: (row.verification_method as string) || null,
-          verificationReason: (row.verification_reason as string) || null,
-        } as ProximityAlertEventInput;
-      }),
-    );
-
+    // Use exactly the same public, unexpired set as the map, including
+    // official bulletins that arrived before the next persistence cycle.
+    const present = await presentEvents();
     const alerts = buildProximityAlerts(
-      alertInputs.filter((input): input is ProximityAlertEventInput => input !== null),
+      present.items.filter(e => severityValue(e.severity) >= severityValue(minimumSeverity)),
       userLat,
       userLng,
       { requestedRadiusKm: radiusKm },
     );
 
-    res.setHeader('Cache-Control', 'private, max-age=30');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       alerts,
       count: alerts.length,
@@ -609,7 +576,7 @@ router.get('/events/nearby-alerts', optionalAuth, async (req: Request, res: Resp
           : {}),
       },
       evaluatedAt: new Date().toISOString(),
-      databaseReachable: true,
+      databaseReachable: present.databaseReachable,
     });
   } catch (error) {
     sendError(res, error);
@@ -618,6 +585,12 @@ router.get('/events/nearby-alerts', optionalAuth, async (req: Request, res: Resp
 
 router.get('/events/:id', async (req: Request, res: Response) => {
   try {
+    if (req.params.id.startsWith('sachet-')) {
+      const event = (await presentEvents()).items.find(e => e.eventKey === req.params.id);
+      if (!event) throw notFound('Bulletin no longer active');
+      res.json({ event, citations: event.citations });
+      return;
+    }
     if (!isSupabaseConfigured()) throw unavailable('Database not configured');
     const event = await getCanonicalEventById(req.params.id);
     if (!event) throw notFound('Event not found or not publicly visible');
@@ -2096,7 +2069,7 @@ router.post('/reports', requireAuth, async (req: Request, res: Response) => {
     // its own lock, so concurrent triggers are safe. Failures here never
     // affect the 201 response — the scheduled job remains the safety net.
     void Promise.resolve()
-      .then(() => runCitizenVerificationJob())
+      .then(() => runCitizenVerificationJob(true))
       .then((jobResult) => {
         console.log(`[reports] post-submit verification pass: ${jobResult.status} processed=${jobResult.recordsProcessed}`);
       })
@@ -2109,7 +2082,7 @@ router.post('/reports', requireAuth, async (req: Request, res: Response) => {
 router.get('/reports/mine', requireAuth, async (req: Request, res: Response) => {
   try {
     const reports = await supabaseRest<Array<Record<string, unknown>>>(
-      `citizen_reports?user_id=eq.${encodeURIComponent(req.user!.id)}&select=id,report_text,accuracy_meters,media_urls,reported_category,reported_at,status,verification_score,verification_reason,linked_event_id,created_at&order=reported_at.desc&limit=50`,
+      `citizen_reports?user_id=eq.${encodeURIComponent(req.user!.id)}&select=id,report_text,accuracy_meters,media_urls,reported_category,reported_at,status,verification_phase,verification_attempts,last_attempt_at,next_attempt_at,verification_score,verification_reason,linked_event_id,created_at&order=reported_at.desc&limit=50`,
       { method: 'GET' },
     );
     res.json({ reports });
@@ -2215,7 +2188,18 @@ router.get('/admin/overview', requireAuth, requireAdmin, async (_req: Request, r
       lastJobAt = null;
     }
 
+    const [manualReview, verifying, oldest, lastVerification, latestIngestionFailure, notifications] = await Promise.all([
+      countOf('citizen_reports?status=eq.VERIFYING&verification_phase=eq.MANUAL_REVIEW&select=id'),
+      countOf('citizen_reports?status=eq.VERIFYING&select=id'),
+      supabaseRest<{reported_at:string}[]>('citizen_reports?status=in.(PENDING,VERIFYING)&select=reported_at&order=reported_at.asc&limit=1'),
+      supabaseRest<{finished_at:string}[]>('job_runs?job_type=eq.citizen_verification&status=eq.COMPLETED&select=finished_at&order=finished_at.desc&limit=1'),
+      supabaseRest('job_runs?job_type=eq.ingestion&status=in.(FAILED,PARTIAL)&select=finished_at,error_message&order=finished_at.desc&limit=1'),
+      supabaseRest('job_runs?job_type=eq.notification&select=status,finished_at,records_created,records_rejected,metadata&order=started_at.desc&limit=1'),
+    ]);
     res.json({
+      latestIngestionFailure, notifications,
+      verification: { manualReview, verifying, pending: pendingReports-verifying,
+        oldestUnresolvedAt: oldest[0]?.reported_at, lastSuccess: lastVerification[0]?.finished_at },
       activeEvents,
       archivedEvents,
       totalReports,
@@ -2264,10 +2248,12 @@ router.get('/admin/past-events', requireAuth, requireAdmin, async (_req: Request
 
 router.get('/admin/reports', requireAuth, requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const reports = await supabaseRest<Array<Record<string, unknown>>>(
-      'citizen_reports?select=id,user_id,report_text,reported_category,status,verification_score,verification_reason,linked_event_id,reported_at&order=reported_at.desc&limit=100',
-      { method: 'GET' },
-    );
+    const fields = 'id,user_id,report_text,reported_category,status,verification_phase,verification_attempts,last_attempt_at,next_attempt_at,verification_score,verification_reason,linked_event_id,reported_at';
+    const [review, recent] = await Promise.all([
+      supabaseRest<Array<{id:string}>>('citizen_reports?verification_phase=eq.MANUAL_REVIEW&select=' + fields + '&order=reported_at.asc&limit=100'),
+      supabaseRest<Array<{id:string}>>('citizen_reports?select=' + fields + '&order=reported_at.desc&limit=100'),
+    ]);
+    const reports = [...new Map([...review, ...recent].map(r => [r.id, r])).values()];
     res.json({ reports });
   } catch (error) {
     sendError(res, error);
@@ -2467,7 +2453,11 @@ router.post('/admin/jobs/:job', requireAuth, requireAdmin, (req: Request, res: R
     // through the status endpoint instead of this request.
     void Promise.resolve()
       .then(() => job())
-      .then((result) => { state.result = result ?? null; })
+      .then((result) => {
+        state.result = result ?? null;
+        const job = result as { status?: string; errorMessage?: string };
+        if (job?.status === 'PARTIAL' || job?.status === 'FAILED') state.error = job.errorMessage || job.status;
+      })
       .catch((error: Error) => { state.error = (error?.message || 'Job failed').slice(0, 500); })
       .finally(() => {
         state.running = false;
@@ -2618,6 +2608,7 @@ router.patch('/admin/reports/:id', requireAuth, requireAdmin, async (req: Reques
 
     const patch: Record<string, unknown> = {
       status: action.status,
+      verification_phase: null, next_attempt_at: null,
       verification_score: action.score,
       verification_reason: reason,
     };
@@ -3021,7 +3012,8 @@ router.post('/jobs/:job', requireCronSecret, async (req: Request, res: Response)
     const job = ADMIN_JOB_MAP[req.params.job];
     if (!job) throw notFound(`Unknown job: ${req.params.job}`);
     const result = await job();
-    res.json({ success: true, result });
+    const failed = ['FAILED', 'PARTIAL'].includes((result as {status: string}).status);
+    res.status(failed ? 503 : 200).json({ success: !failed, result });
   } catch (error) {
     sendError(res, error);
   }
@@ -3048,15 +3040,23 @@ router.get('/health', async (_req: Request, res: Response) => {
 
   checks.groqAI = { status: isGroqConfigured() ? 'configured' : 'not_configured' };
   checks.embedding = { status: isEmbeddingAvailable() ? 'configured' : 'not_configured' };
-  checks.sachet = { status: process.env.SOURCE_SACHET_ENABLED === 'false' ? 'disabled' : 'operational' };
-  checks.googleNews = { status: process.env.SOURCE_GOOGLE_NEWS_ENABLED === 'false' ? 'disabled' : 'operational' };
+  const sources = await supabaseRest<{source_key:string;health_status:string;last_success_at:string}[]>(
+    'source_definitions?source_key=in.(sachet-cap,google-news-rss)&select=source_key,health_status,last_success_at',
+  ).catch(() => []);
+  const health = (key: string, disabled: boolean) => {
+    const row = sources.find(r => r.source_key === key);
+    return { status: disabled ? 'disabled' : row?.health_status === 'UP' &&
+      Date.now() - Date.parse(row.last_success_at) < 30 * 60000 ? 'operational' : 'degraded' };
+  };
+  checks.sachet = health('sachet-cap', process.env.SOURCE_SACHET_ENABLED === 'false');
+  checks.googleNews = health('google-news-rss', process.env.SOURCE_GOOGLE_NEWS_ENABLED === 'false');
   checks.email = { status: isEmailConfigured() ? 'configured' : 'not_configured' };
   checks.sms = { status: isSmsConfigured() ? 'configured' : 'not_configured' };
 
   const operational = Object.values(checks).filter((c) => c.status === 'operational' || c.status === 'configured').length;
 
   res.json({
-    status: checks.database?.status === 'degraded' ? 'degraded' : 'ok',
+    status: Object.values(checks).some(c => c.status === 'degraded') ? 'degraded' : 'ok',
     timestamp: new Date().toISOString(),
     checks,
     operationalCount: operational,

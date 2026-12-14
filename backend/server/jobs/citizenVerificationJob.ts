@@ -1,10 +1,14 @@
 import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
 import { citizenReportVerification } from '../lib/verification';
-import { nearbyEvents } from '../lib/searchRetrieval';
+import { cache } from '../lib/cache';
+import { listActiveCanonicalEvents } from '../repositories/canonicalEvents';
+import type { CanonicalEventDto } from '../types/canonicalEvent';
+import { coverageDistanceKm } from '../lib/proximityAlerts';
 import { assessReportText } from '../lib/reportQuality';
 import { moderateChatInput } from '../lib/moderation';
 import {
   COMMUNITY_REPORT_THRESHOLD,
+  REPORT_MAX_ACCURACY_METERS,
   REPORT_EVENT_MATCH_RADIUS_KM,
   CITIZEN_CLUSTER_RADIUS_KM,
   CITIZEN_EVENT_TTL_HOURS,
@@ -14,7 +18,7 @@ import { isIndiaRelevantEvidence } from '../lib/researchOrchestrator';
 import { extractLocationsFromText } from '../lib/geocoding';
 import { resolveSource } from '../lib/sourceRegistry';
 import { contentHash } from '../lib/contentHash';
-import { startJobRun, finishJobRun, type JobResult } from './jobRunner';
+import { runPresentJob, safeJobError, type JobResult } from './jobRunner';
 
 /**
  * Citizen-report verification pipeline (spec section 4).
@@ -44,26 +48,19 @@ const MAX_EXTERNAL_LOOKUPS_PER_RUN = 8;
 
 export const CITIZEN_CLUSTER_MIN_REPORTS = COMMUNITY_REPORT_THRESHOLD;
 
-/** Per-report timeout: a verification pass must never wedge the whole job. */
-const CLUSTER_TIMEOUT_MS = 60_000;
-
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms),
-    ),
-  ]);
-}
-
 interface PendingReport {
   id: string;
   user_id: string;
+  status: 'PENDING' | 'VERIFYING';
   report_text: string;
   reported_category: string | null;
   /** PostgREST may return PostGIS geometry as WKB hex, WKT, or GeoJSON depending on accept header/defaults. */
   geometry: unknown;
   reported_at: string;
+  accuracy_meters: number | null;
+  due: boolean;
+  verification_attempts: number;
+  verification_failures: number;
   risk_score?: number;
   risk_factors?: string[];
 }
@@ -164,7 +161,8 @@ function clusterReports(reports: PendingReport[]): Cluster[] {
     const [lat, lng] = coords;
     let home: Cluster | null = null;
     for (const cluster of clusters) {
-      if (haversineKm(lat, lng, cluster.lat, cluster.lng) <= CLUSTER_RADIUS_KM) {
+      if (report.reported_category === cluster.reports[0].reported_category &&
+          haversineKm(lat, lng, cluster.lat, cluster.lng) <= CLUSTER_RADIUS_KM) {
         home = cluster;
         break;
       }
@@ -183,15 +181,13 @@ function clusterReports(reports: PendingReport[]): Cluster[] {
 }
 
 async function rejectReport(report: PendingReport, reason: string): Promise<void> {
-  await supabaseRest(`citizen_reports?id=eq.${report.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({
-      status: 'REJECTED',
-      verification_score: 0,
-      verification_reason: reason.slice(0, 500),
-      updated_at: new Date().toISOString(),
-    }),
-  }).catch(() => undefined);
+  await patchReport(report, { status: 'REJECTED', verification_score: 0, verification_reason: reason });
+}
+
+async function manualReview(report: PendingReport, reason: string, failures = report.verification_failures): Promise<void> {
+  await patchReport(report, {
+    status: 'VERIFYING', verification_phase: 'MANUAL_REVIEW', verification_failures: failures, next_attempt_at: null, verification_reason: reason,
+  });
 }
 
 /**
@@ -201,24 +197,25 @@ async function rejectReport(report: PendingReport, reason: string): Promise<void
  * REJECTED with an explicit reason — never silently dropped, and never
  * counted toward COMMUNITY_REPORT_THRESHOLD.
  */
-function isSubstantiveReport(report: PendingReport, seenPayloads: Map<string, string>): boolean {
+async function isSubstantiveReport(report: PendingReport, seenPayloads: Map<string, string>): Promise<boolean> {
   const quality = assessReportText(report.report_text || '');
   if (!quality.accepted) {
-    void rejectReport(report, `Not substantive: ${quality.reason}`);
+    await rejectReport(report, `Not substantive: ${quality.reason}`);
     return false;
   }
   const moderation = moderateChatInput(report.report_text || '');
   if (!moderation.allowed) {
-    void rejectReport(report, `Content blocked by moderation (${moderation.category}).`);
+    await rejectReport(report, `Content blocked by moderation (${moderation.category}).`);
     return false;
   }
   // Duplicate/replay detection: identical normalized payload from the SAME
   // user (or from any user when text is identical) cannot inflate clusters.
-  const normalized = (report.report_text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 400);
+  const normalized = (report.report_text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().slice(0, 400);
   const payloadKey = `${report.user_id}:${normalized}`;
-  const globalKey = normalized;
-  if (seenPayloads.has(payloadKey) || seenPayloads.get(globalKey) === report.user_id) {
-    void rejectReport(report, 'Duplicate submission: an identical report already exists in this verification run.');
+  const globalKey = report.reported_category + ':' + normalized + ':' + reportCoords(report)?.map(n => n.toFixed(2)).join(',');
+
+  if (seenPayloads.has(payloadKey) || seenPayloads.has(globalKey)) {
+    await patchReport(report, { status: 'DUPLICATE', verification_reason: 'An identical report has already been submitted.' });
     return false;
   }
   seenPayloads.set(payloadKey, report.user_id);
@@ -227,10 +224,19 @@ function isSubstantiveReport(report: PendingReport, seenPayloads: Map<string, st
 }
 
 async function patchReport(report: PendingReport, patch: Record<string, unknown>): Promise<void> {
-  await supabaseRest(`citizen_reports?id=eq.${report.id}`, {
+  const now = Date.now();
+  const waiting = patch.status === 'VERIFYING';
+  const rows = await supabaseRest<{id:string}[]>(`citizen_reports?id=eq.${report.id}&status=in.(PENDING,VERIFYING)&select=id`, {
     method: 'PATCH',
-    body: JSON.stringify({ ...patch, updated_at: new Date().toISOString() }),
-  }).catch((err: unknown) => console.warn('report update failed:', (err as Error).message));
+    body: JSON.stringify({
+      verification_phase: waiting ? 'AWAITING_EVIDENCE' : null,
+      verification_attempts: report.verification_attempts + 1,
+      verification_failures: 0, last_attempt_at: new Date(now).toISOString(),
+      next_attempt_at: waiting ? new Date(now + Math.min(15, 2 ** Math.min(4, report.verification_attempts)) * 60000).toISOString() : null,
+      ...patch, updated_at: new Date(now).toISOString(),
+    }),
+  });
+  if (!rows?.length) throw new Error('Report was already resolved or could not be updated');
 }
 
 // ---------------------------------------------------------------------------
@@ -308,16 +314,18 @@ async function searchExternalEvidence(
     .join(' ')
     .slice(0, 600);
   const { city, district, state } = extractLocationsFromText(joinedText);
-  const place = [city, district].filter(Boolean).join(' ') || state || '';
+  const place = [city, district].filter(p => p && p.toLowerCase() !== state?.toLowerCase()).join(' ');
   const query = [category, place, 'India'].filter(Boolean).join(' ');
 
-  const articles = await searchGoogleNews(query, { isCurrentNews: false, windowHours: 168, maxResults: 8 });
+  if (!place || category === 'General Alert' || process.env.SOURCE_GOOGLE_NEWS_ENABLED === 'false') return [];
+  const articles = await searchGoogleNews(query, { isCurrentNews: true, windowHours: 48, maxResults: 12, throwOnError: true });
   const matches = articles.filter((article) =>
     isIndiaRelevantEvidence(article.title, article.summary) &&
     isRecentEvidence(article.publishedAt) &&
-    articleMatchesCluster(article, { category, city, district, state }),
+    Math.abs(Date.parse(article.publishedAt) - Date.parse(cluster.reports[0].reported_at)) <= 24 * 3600000 &&
+    articleMatchesCluster(article, { category, city: city === state ? undefined : city, district, state }),
   );
-  return matches.slice(0, 4).map((article) => ({
+  return [...new Map(matches.map(a => [a.publisher.trim().toLowerCase(), a])).values()].slice(0, 4).map((article) => ({
     title: article.title,
     url: article.url,
     publisher: article.publisher,
@@ -329,8 +337,7 @@ async function searchExternalEvidence(
 /** Links matched news articles as real citations on the promoted event. */
 async function linkEvidenceObservations(eventId: string, evidence: ExternalEvidence[]): Promise<void> {
   if (evidence.length === 0) return;
-  const source = await resolveSource('google-news-rss').catch(() => null);
-  if (!source) return;
+  const source = await resolveSource('google-news-rss');
   const now = new Date().toISOString();
   for (const item of evidence) {
     const hash = contentHash(`${item.title}|${item.summary}|${item.url}`);
@@ -359,14 +366,14 @@ async function linkEvidenceObservations(eventId: string, evidence: ExternalEvide
         ).catch(() => [] as Array<{ id: string }>);
         observationId = existing[0]?.id || null;
       }
-      if (!observationId) continue;
+      if (!observationId) throw new Error('Evidence observation was not persisted');
       await supabaseRest('event_sources?on_conflict=event_id,source_id,source_observation_id', {
         method: 'POST',
         headers: { Prefer: 'resolution=ignore-duplicates' },
         body: JSON.stringify({ event_id: eventId, source_id: source.id, source_observation_id: observationId }),
-      }).catch(() => undefined);
+      });
     } catch (err) {
-      console.warn('[citizen-verification] evidence link failed:', (err as Error).message);
+      throw new Error('Evidence link failed: ' + safeJobError(err));
     }
   }
 }
@@ -423,7 +430,8 @@ async function ensureClusterEvent(
   evidence: ExternalEvidence[],
 ): Promise<{ eventId: string; created: boolean } | null> {
   const now = new Date().toISOString();
-  const dateStr = now.split('T')[0];
+  const latest = Math.max(...cluster.reports.map(r => Date.parse(r.reported_at)));
+  const dateStr = new Date(latest).toISOString().split('T')[0];
   const eventType = category || cluster.reports[0].reported_category || 'General Alert';
 
   const joinedText = cluster.reports.map((report) => report.report_text).join(' ').slice(0, 600);
@@ -436,7 +444,7 @@ async function ensureClusterEvent(
   const title = `Citizen-reported ${eventType} — ${placeLabel}`.slice(0, 300);
   const geometryWkt = `SRID=4326;POINT(${cluster.lng} ${cluster.lat})`;
 
-  const meetsCommunityThreshold = cluster.reports.length >= CITIZEN_CLUSTER_MIN_REPORTS;
+  const meetsCommunityThreshold = new Set(cluster.reports.map(r => r.user_id)).size >= CITIZEN_CLUSTER_MIN_REPORTS;
   const promotedByExternal = evidence.length > 0;
   if (!meetsCommunityThreshold && !promotedByExternal) return null; // not promotable this run
 
@@ -478,14 +486,14 @@ async function ensureClusterEvent(
       // Spec 4.6: citizen events never live longer than 24h. present_until
       // both expires them from the active view/RPC and lets the lifecycle
       // job retire them to the archive afterwards.
-      present_until: new Date(Date.now() + CITIZEN_EVENT_TTL_HOURS * 3_600_000).toISOString(),
+      present_until: new Date(latest + CITIZEN_EVENT_TTL_HOURS * 3_600_000).toISOString(),
       verification_status: 'PROVISIONALLY_VERIFIED',
       verification_score: score,
       verification_method: method,
       verification_reason: reason.slice(0, 500),
       location_confidence: 0.6,
     }),
-  }).catch(() => [] as Array<{ id: string }>);
+  });
 
   let eventId = rows?.[0]?.id || null;
   if (!eventId) {
@@ -495,7 +503,8 @@ async function ensureClusterEvent(
     ).catch(() => [] as Array<{ id: string }>);
     eventId = existing[0]?.id || null;
   }
-  if (!eventId) return null;
+  if (!eventId) throw new Error('Could not persist corroborated incident');
+  cache.invalidate('present');
   if (promotedByExternal) await linkEvidenceObservations(eventId, evidence);
   return { eventId, created: Boolean(rows?.[0]?.id) };
 }
@@ -512,8 +521,25 @@ async function ensureClusterEvent(
  * Concurrency: reports are processed by a bounded worker pool instead of
  * sequentially, so a 50-report backlog finishes in seconds rather than minutes.
  */
-export async function runCitizenVerificationJob(): Promise<JobResult> {
-  const runId = await startJobRun('citizen_verification');
+let running: Promise<JobResult> | undefined;
+let rerun = false;
+
+export function runCitizenVerificationJob(afterSubmission = false): Promise<JobResult> {
+  if (running) {
+    if (afterSubmission) rerun = true;
+    return running;
+  }
+  running = runPresentJob('citizen_verification', verifyBatch).finally(() => {
+    running = undefined;
+    if (rerun) {
+      rerun = false;
+      void runCitizenVerificationJob().catch(err => console.warn('[verification]', safeJobError(err)));
+    }
+  });
+  return running;
+}
+
+async function verifyBatch(): Promise<JobResult> {
   const result: JobResult = {
     jobType: 'citizen_verification',
     status: 'COMPLETED',
@@ -526,24 +552,37 @@ export async function runCitizenVerificationJob(): Promise<JobResult> {
   if (!isSupabaseConfigured()) {
     result.status = 'FAILED';
     result.errorMessage = 'Supabase is not configured';
-    if (runId) await finishJobRun(runId, result);
     return result;
   }
 
-  const pendingReports = await supabaseRest<PendingReport[]>(
-    'citizen_reports?status=in.(PENDING,VERIFYING)&select=id,user_id,report_text,reported_category,geometry,reported_at,risk_score,risk_factors&order=reported_at.asc&limit=100',
-    { method: 'GET' },
-  ).catch((error: Error) => {
-    console.error('[citizen-verification] failed to fetch pending reports:', error.message);
-    return [] as PendingReport[];
-  });
+  try {
+    await processQueue(result);
+  } catch (error) {
+    result.status = 'FAILED';
+    result.errorMessage = safeJobError(error);
+  }
+  return result;
+}
 
+async function eachReport(reports: PendingReport[], work: (r: PendingReport) => Promise<void>) {
+  for (let i = 0; i < reports.length; i += WORKER_CONCURRENCY) {
+    const results = await Promise.allSettled(reports.slice(i, i + WORKER_CONCURRENCY).map(work));
+    for (const r of results) if (r.status === 'rejected') throw r.reason;
+  }
+}
+
+async function processQueue(result: JobResult): Promise<void> {
+  const pendingReports = await supabaseRest<PendingReport[]>('rpc/report_verification_queue', {
+    method: 'POST', body: JSON.stringify({ p_radius_m: CLUSTER_RADIUS_KM * 1000 }),
+  });
+  if (!pendingReports.length) return;
   result.recordsProcessed = pendingReports.length;
 
   // ---- Phase 0: quarantine high-risk reports + drop garbage (parallel) ----
   const cleanReports: PendingReport[] = [];
   const seenPayloads = new Map<string, string>();
-  await Promise.all(pendingReports.map(async (report) => {
+  pendingReports.sort((a, b) => a.reported_at.localeCompare(b.reported_at));
+  await eachReport(pendingReports, async report => {
     const riskScore = Number(report.risk_score || 0);
     if (riskScore >= 0.6) {
       const factors = report.risk_factors || [];
@@ -551,77 +590,85 @@ export async function runCitizenVerificationJob(): Promise<JobResult> {
       result.recordsRejected++;
       return;
     }
-    if (isSubstantiveReport(report, seenPayloads)) {
+    if (Date.now() - Date.parse(report.reported_at) >= CITIZEN_EVENT_TTL_HOURS * 3600000) {
+      await manualReview(report, 'The live reporting window closed without confirmation. Awaiting manual review.');
+      result.recordsUpdated++;
+      return;
+    }
+    if (await isSubstantiveReport(report, seenPayloads)) {
       cleanReports.push(report);
     } else {
       result.recordsRejected++;
     }
-  }));
+  });
 
   // ---- Phase 1: spatial clustering of clean reports ----
   // Reports WITHOUT usable coordinates cannot be spatially verified; they get
   // an explicit terminal state instead of silently looping in PENDING forever.
   const clusterableReports: PendingReport[] = [];
   for (const report of cleanReports) {
-    if (reportCoords(report)) {
+    const coords = reportCoords(report);
+    if (coords && coords[0] >= 6 && coords[0] <= 38.8 && coords[1] >= 67.5 && coords[1] <= 98.8 &&
+        report.accuracy_meters != null && report.accuracy_meters >= 0 && report.accuracy_meters <= REPORT_MAX_ACCURACY_METERS) {
       clusterableReports.push(report);
     } else {
-      await patchReport(report, {
-        status: 'VERIFYING',
-        verification_score: 0.3,
-        verification_reason: 'No usable location data was attached to this report, so it cannot be spatially verified. Text-only reports require manual review.',
-      });
-      result.recordsRejected++;
+      await manualReview(report, 'Location unavailable or insufficiently precise. Awaiting manual review.');
+      result.recordsUpdated++;
     }
   }
-  const clusters = clusterReports(clusterableReports);
+  clusterableReports.sort((a, b) => Number(b.due) - Number(a.due) || Number(a.status !== 'PENDING') - Number(b.status !== 'PENDING') || a.verification_attempts - b.verification_attempts);
+  const clusters = clusterReports(clusterableReports).filter(c => c.reports.some(r => r.due));
 
-  // ---- Phase 2: per-cluster decisions (parallel, bounded, timed) ----
-  let externalLookupsUsed = 0;
-  const cursor = { value: 0 };
-  const workers = Array.from({ length: Math.min(WORKER_CONCURRENCY, clusters.length || 1) }, async () => {
-    while (cursor.value < clusters.length) {
-      const cluster = clusters[cursor.value++];
+  if (!clusters.length) return;
+  // Read verified coordinates once per batch. A future forecast cannot
+  // corroborate an on-the-ground observation.
+  const present = await listActiveCanonicalEvents();
+  if (present.databaseReachable === false) throw new Error('Active evidence store unavailable');
+  const active = present.items.filter(e => !e.stale && !e.id.startsWith('sachet-') &&
+    (!e.startedAt || Date.parse(e.startedAt) <= Date.now()) && (!e.presentUntil || Date.parse(e.presentUntil) > Date.now()));
+  let cursor = 0;
+  let freshSearches = 0;
+  let retrySearches = 0;
+  const reserve = Math.min(MAX_EXTERNAL_LOOKUPS_PER_RUN / 2,
+    clusters.filter(c => c.reports[0].status === 'VERIFYING').length);
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(WORKER_CONCURRENCY, clusters.length) }, async () => {
+    while (cursor < clusters.length) {
+      const cluster = clusters[cursor++];
       try {
-        await withTimeout(
-          processCluster(cluster, result, () => {
-            if (externalLookupsUsed >= MAX_EXTERNAL_LOOKUPS_PER_RUN) return false;
-            externalLookupsUsed += 1;
-            return true;
-          }),
-          CLUSTER_TIMEOUT_MS,
-          'cluster verification',
-        );
+        await processCluster(cluster, result, active, () => {
+          if (freshSearches + retrySearches >= MAX_EXTERNAL_LOOKUPS_PER_RUN) return false;
+          if (cluster.reports[0].status === 'PENDING') {
+            if (freshSearches >= MAX_EXTERNAL_LOOKUPS_PER_RUN - reserve) return false;
+            freshSearches++;
+          } else retrySearches++;
+          return true;
+        });
       } catch (err) {
-        // A failing/timeout cluster must still terminate: reports keep their
-        // VERIFYING state (a real terminal state for the UI) instead of
-        // being stuck in PENDING forever.
-        console.warn('cluster verification failed:', (err as Error).message);
-        await Promise.all(cluster.reports.map((report) =>
-          patchReport(report, {
-            status: 'VERIFYING',
-            verification_reason: `Verification run failed (${((err as Error).message || 'error').slice(0, 200)}); will retry on the next scheduled run.`,
-          }),
-        ));
+        result.status = 'PARTIAL';
+        result.errorMessage = safeJobError(err);
+        console.warn('[citizen-verification] cluster failed:', result.errorMessage);
+        await eachReport(cluster.reports.filter(r => r.due), async report => {
+          const failures = report.verification_failures + 1;
+          if (failures >= 5) {
+            await manualReview(report, 'Automatic checks repeatedly failed. Awaiting manual review.', failures);
+          } else {
+            await patchReport(report, {
+              status: 'VERIFYING', verification_phase: 'RETRY_SCHEDULED', verification_failures: failures,
+              next_attempt_at: new Date(Date.now() + 60000 * 2 ** (failures - 1)).toISOString(),
+              verification_reason: 'Verification service unavailable. Retrying automatically.',
+            });
+          }
+        });
       }
     }
-  });
-  await Promise.all(workers);
-
-  // Observability: an all-zero run on non-empty input means a silent fall-through.
-  if (result.recordsProcessed > 0 && result.recordsCreated === 0 && result.recordsUpdated === 0 && result.recordsRejected === 0) {
-    console.warn(
-      `[citizen-verification] run completed with NO decisions (processed=${result.recordsProcessed}) — reports may have failed to update; investigate geometry/status filters`,
-    );
-  }
-
-  if (runId) await finishJobRun(runId, result);
-  return result;
+  }));
+  for (const worker of workers) if (worker.status === 'rejected') throw worker.reason;
 }
 
 async function processCluster(
   cluster: Cluster,
   result: JobResult,
+  active: CanonicalEventDto[],
   claimExternalLookup: () => boolean,
 ): Promise<void> {
   const anchor = cluster.reports[0];
@@ -629,18 +676,19 @@ async function processCluster(
   const lng = cluster.lng;
   const category = anchor.reported_category || 'General Alert';
 
-  // Corroboration: verified active canonical events near the cluster.
-  let nearbyVerifiedCount = 0;
-  let linkedEventId: string | null = null;
-  const nearby = await nearbyEvents(lat, lng, REPORT_EVENT_MATCH_RADIUS_KM).catch(() => []);
-  nearbyVerifiedCount = nearby.length;
-  if (nearby.length > 0) {
-    const matching = nearby.find((hit) => anchor.reported_category && hit.event_type === anchor.reported_category);
-    linkedEventId = (matching || nearby[0]).event_id;
-  }
-
-  const duplicateCount = Math.max(0, cluster.reports.length - 1);
-  const isStrongCluster = cluster.reports.length >= CITIZEN_CLUSTER_MIN_REPORTS;
+  const nearby = active.filter(e => category !== 'General Alert' && e.eventType === category &&
+    !(e.official && ['Future', 'Past'].includes(e.official.urgency)) &&
+    cluster.reports.every(r => {
+      const [y, x] = reportCoords(r)!;
+      return (!e.startedAt || Date.parse(e.startedAt) <= Date.parse(r.reported_at) + 3600000) &&
+        coverageDistanceKm(e, y, x) <= REPORT_EVENT_MATCH_RADIUS_KM;
+    }));
+  const nearbyVerifiedCount = nearby.length;
+  let linkedEventId = nearby[0]?.id ?? null;
+  const independent = new Map(cluster.reports.map(r => [r.user_id, r]));
+  const duplicateCount = Math.max(0, independent.size - 1);
+  const isStrongCluster = independent.size >= CITIZEN_CLUSTER_MIN_REPORTS;
+  const uniqueCluster = { ...cluster, reports: [...independent.values()] };
 
   // ---- Cluster-first rule ----
   // A spatial cluster of CITIZEN_CLUSTER_MIN_REPORTS+ independent reports is
@@ -650,18 +698,18 @@ async function processCluster(
   // This decision outranks the per-report spam heuristic, which would
   // otherwise misread a genuine 20-report cluster as a duplicate flood.
   if (isStrongCluster && !linkedEventId) {
-    const ensured = await ensureClusterEvent(cluster, category, []);
+    const ensured = await ensureClusterEvent(uniqueCluster, category, []);
     if (ensured) {
       linkedEventId = ensured.eventId;
       if (ensured.created) result.recordsCreated++;
-      await Promise.all(cluster.reports.map((report) =>
+      await eachReport(cluster.reports, (report) =>
         patchReport(report, {
           status: 'VERIFIED',
           verification_score: 0.85,
-          verification_reason: `Corroborated by ${cluster.reports.length} independent citizen reports within ${CLUSTER_RADIUS_KM} km. Promoted to the Present layer by community confirmation.`,
+          verification_reason: `Corroborated by ${independent.size} independent citizen reports within ${CLUSTER_RADIUS_KM} km. Promoted to the Present layer by community confirmation.`,
           linked_event_id: ensured.eventId,
         }),
-      ));
+      );
       result.recordsUpdated += cluster.reports.length;
       return;
     }
@@ -671,8 +719,18 @@ async function processCluster(
   // Sub-threshold clusters with no covering event may still describe a real,
   // news-worthy incident. Search trusted coverage for the same event
   // (hazard + specific place + recent window); a match promotes the cluster.
-  if (!isStrongCluster && !linkedEventId && claimExternalLookup()) {
-    try {
+  if (!isStrongCluster && !linkedEventId) {
+    cluster.reports = cluster.reports.filter(r => r.due);
+    if (category !== 'General Alert' && !claimExternalLookup()) return;
+    await eachReport(cluster.reports, async report => {
+      const rows = await supabaseRest<{id:string}[]>(`citizen_reports?id=eq.${report.id}&status=in.(PENDING,VERIFYING)&select=id`, {
+        method: 'PATCH', body: JSON.stringify({ status: 'VERIFYING', verification_phase: 'CHECKING',
+          verification_reason: 'Checking independent local evidence.', last_attempt_at: new Date().toISOString(),
+          next_attempt_at: new Date(Date.now() + 180000).toISOString() }),
+      });
+      if (!rows?.length) throw new Error('Report no longer queued');
+    });
+    {
       const evidence = await searchExternalEvidence(cluster, category);
       if (evidence.length > 0) {
         const joinedText = cluster.reports.map((report) => report.report_text).join(' ').slice(0, 600);
@@ -682,26 +740,23 @@ async function processCluster(
         // place match in one article is sufficient.
         const promotable = hasSpecificPlace || evidence.length >= 2;
         if (promotable) {
-          const ensured = await ensureClusterEvent(cluster, category, evidence);
+          const ensured = await ensureClusterEvent(uniqueCluster, category, evidence);
           if (ensured) {
             linkedEventId = ensured.eventId;
             if (ensured.created) result.recordsCreated++;
-            await Promise.all(cluster.reports.map((report) =>
+            await eachReport(cluster.reports, (report) =>
               patchReport(report, {
                 status: 'VERIFIED',
                 verification_score: 0.8,
                 verification_reason: `Corroborated by external coverage: ${evidence.map((item) => item.title).join('; ').slice(0, 260)}`,
                 linked_event_id: ensured.eventId,
               }),
-            ));
+            );
             result.recordsUpdated += cluster.reports.length;
             return;
           }
         }
       }
-    } catch (err) {
-      // External lookup failure must not block the per-report path below.
-      console.warn('[citizen-verification] external evidence lookup failed:', (err as Error).message);
     }
   }
 
@@ -733,7 +788,6 @@ async function processCluster(
       verification_reason: decision.reason,
       linked_event_id: linkedEventId,
     });
-    if (decision.status === 'VERIFIED') result.recordsUpdated++;
-    else result.recordsRejected++;
+    result.recordsUpdated++;
   }
 }

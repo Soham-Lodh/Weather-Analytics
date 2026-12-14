@@ -52,7 +52,7 @@ export function App() {
  * react to auth state (Sign up button vs. profile avatar) without prop drilling.
  */
 function AppShell() {
-  const { user } = useAuth();
+  const { user, loading } = useAuth();
   const [currentRoute, setCurrentRoute] = useState<string>(() =>
     typeof window === 'undefined' ? '/' : window.location.pathname
   );
@@ -144,11 +144,11 @@ function AppShell() {
 
   // Admin is gated: signed-out visitors land on the auth page instead.
   useEffect(() => {
-    if (!user && currentRoute === '/admin') {
+    if (!loading && !user && currentRoute === '/admin') {
       setCurrentRoute('/profile');
       window.history.replaceState({}, '', '/profile');
     }
-  }, [user, currentRoute]);
+  }, [user, loading, currentRoute]);
 
   const isKnownRoute = ['/', '/present', '/past', '/report', '/profile', '/admin', '/admin/login', '/update-password', '/team'].includes(currentRoute);
 

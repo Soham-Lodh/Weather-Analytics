@@ -339,13 +339,16 @@ export function minDistanceToPolygon(
 ): number {
   if (!polygonCoords || polygonCoords.length === 0) return Infinity;
 
+  // Project each edge onto the local tangent plane at the query point.
+  // Nearest-vertex distance overestimates separation along long edges.
   let minDistance = Infinity;
+  const scale = Math.cos(point[0] * Math.PI / 180);
   for (let i = 0; i < polygonCoords.length; i++) {
-    const vertex = polygonCoords[i];
-    const d = calculateHaversineDistance(point[0], point[1], vertex[0], vertex[1]);
-    if (d < minDistance) {
-      minDistance = d;
-    }
+    const a = polygonCoords[i], b = polygonCoords[(i + 1) % polygonCoords.length];
+    const x = (a[1] - point[1]) * scale, y = a[0] - point[0];
+    const dx = (b[1] - a[1]) * scale, dy = b[0] - a[0];
+    const t = Math.max(0, Math.min(1, -(x * dx + y * dy) / (dx * dx + dy * dy || 1)));
+    minDistance = Math.min(minDistance, 111.195 * Math.hypot(x + dx * t, y + dy * t));
   }
   return minDistance;
 }

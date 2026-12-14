@@ -50,6 +50,11 @@ export interface SachetAlert {
   description: string;
   instruction: string; // Verbatim official instruction
   areaDesc: string;
+  polygons?: AlertPolygon[];
+  circles?: AlertCircle[];
+  approximate?: boolean;
+  translation?: string;
+  indexVersion?: string;
   polygon?: AlertPolygon;
   circle?: AlertCircle;
   centroid?: [number, number]; // [lat, lng]

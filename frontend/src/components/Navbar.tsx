@@ -37,7 +37,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     { label: 'Present', path: '/present' },
     { label: 'Past', path: '/past' },
     { label: 'Report Incident', path: '/report' },
-    { label: 'Admin', path: '/admin' },
+    { label: 'Team', path: '/team' },
   ];
 
   // Dismiss the account dropdown on outside click / Escape.
@@ -63,7 +63,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   useEffect(() => {
     setIsMobileMenuOpen(false);
     setIsAccountMenuOpen(false);
-  }, [currentRoute]);
+  }, [currentRoute, user?.id, isAdmin]);
 
   const go = (route: string) => {
     onRouteChange(route);
@@ -75,11 +75,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   const initial = (user?.email || '?').charAt(0).toUpperCase();
 
   const isActive = (path: string) =>
-    currentRoute === path || (path === '/admin' && currentRoute.startsWith('/admin'));
+    currentRoute === path;
 
   return (
     <header className="fixed top-0 left-0 right-0 z-50 bg-[#ECF8F8]/70 backdrop-blur-md border-b border-[#DDDDDD]/60 shadow-sm font-sans">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 lg:gap-4">
 
         {/* Logo and Application Name */}
         <div className="flex items-center gap-2 cursor-pointer select-none shrink-0" onClick={() => go('/')}>
@@ -91,7 +91,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Center Desktop Navigation links */}
-        <nav className="hidden md:flex items-center gap-1">
+        <nav className="hidden lg:flex items-center gap-1">
           {navItems.map((item) => (
             <button
               key={item.path}
@@ -108,7 +108,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </nav>
 
         {/* Right side controls */}
-        <div className="hidden md:flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 ml-auto">
           {/* AI Chatbot button */}
           {onOpenVoiceAssistant && (
             <button
@@ -118,7 +118,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               title="Open AI Chatbot"
             >
               <Bot className="w-4 h-4 shrink-0" />
-              <span>AI Chatbot</span>
+              <span className="hidden lg:inline">AI Chatbot</span>
             </button>
           )}
 
@@ -127,7 +127,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={onRefreshFeed}
-              className="p-2 rounded-xl bg-white hover:bg-[#ECF8F8] border border-[#DDDDDD] text-[#747F8D] hover:text-[#0F1B29] transition-colors shadow-sm cursor-pointer"
+              className="hidden lg:block p-2 rounded-xl bg-white hover:bg-[#ECF8F8] border border-[#DDDDDD] text-[#747F8D] hover:text-[#0F1B29] transition-colors shadow-sm cursor-pointer"
               title="Refresh feed"
             >
               <RefreshCw className="w-4 h-4" />
@@ -141,7 +141,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <div className="relative" ref={accountMenuRef}>
               <button
                 type="button"
-                onClick={() => setIsAccountMenuOpen((open) => !open)}
+                onClick={() => { setIsMobileMenuOpen(false); setIsAccountMenuOpen(open => !open); }}
                 aria-haspopup="menu"
                 aria-expanded={isAccountMenuOpen}
                 className={`flex items-center gap-1 pl-1 pr-1.5 py-1 rounded-full border transition-all duration-200 cursor-pointer shadow-sm ${isAccountMenuOpen
@@ -164,7 +164,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               {isAccountMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 top-[calc(100%+8px)] w-64 bg-white border border-[#DDDDDD] rounded-2xl shadow-lg overflow-hidden animate-in slide-in-from-top-2 fade-in duration-150"
+                  className="absolute -right-12 lg:right-0 top-[calc(100%+8px)] w-64 max-w-[calc(100vw-2rem)] bg-white border border-[#DDDDDD] rounded-2xl shadow-lg overflow-hidden animate-in slide-in-from-top-2 fade-in duration-150"
                 >
                   <div className="px-4 py-3.5 border-b border-[#DDDDDD]/70 bg-[#ECF8F8]/60">
                     <p className="text-xs font-semibold text-[#0F1B29] truncate">
@@ -192,6 +192,17 @@ export const Navbar: React.FC<NavbarProps> = ({
                       <UserRound className="w-4 h-4 text-[#747F8D]" />
                       My profile
                     </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => go('/admin')}
+                        className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold text-[#0F1B29] hover:bg-[#DDDDDD]/40 transition-colors cursor-pointer"
+                      >
+                        <ShieldCheck className="w-4 h-4 text-[#747F8D]" />
+                        Admin Panel
+                      </button>
+                    )}
                     <button
                       type="button"
                       role="menuitem"
@@ -213,7 +224,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={() => go('/profile')}
-              className="px-4 py-2 rounded-xl bg-[#0F1B29] hover:bg-[#0f1b29]/90 text-white text-xs sm:text-sm font-semibold transition-all duration-200 shadow-sm cursor-pointer"
+              className="hidden lg:block px-4 py-2 rounded-xl bg-[#0F1B29] hover:bg-[#0f1b29]/90 text-white text-xs sm:text-sm font-semibold transition-all duration-200 shadow-sm cursor-pointer"
             >
               Sign up
             </button>
@@ -221,34 +232,12 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Mobile Menu Controls */}
-        <div className="flex md:hidden items-center gap-2">
-          {/* AI Chatbot button on Mobile */}
-          {onOpenVoiceAssistant && (
-            <button
-              type="button"
-              onClick={onOpenVoiceAssistant}
-              className="p-2 rounded-lg bg-[#0F1B29] text-white hover:bg-[#0f1b29]/90 shadow-sm transition-all duration-200 cursor-pointer"
-              title="Open AI Chatbot"
-            >
-              <Bot className="w-4 h-4" />
-            </button>
-          )}
-
-          {/* Mobile avatar / sign-in shortcut */}
-          {!loading && user && (
-            <button
-              type="button"
-              onClick={() => go('/profile')}
-              className="w-9 h-9 rounded-full bg-[#0F1B29] text-white text-xs font-bold flex items-center justify-center select-none cursor-pointer"
-              title="My profile"
-            >
-              {initial}
-            </button>
-          )}
-
+        <div className="flex lg:hidden items-center gap-2">
           <button
             type="button"
-            onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+            aria-label="Navigation menu"
+            aria-expanded={isMobileMenuOpen}
+            onClick={() => { setIsAccountMenuOpen(false); setIsMobileMenuOpen(!isMobileMenuOpen); }}
             className="p-2 rounded-lg border border-[#DDDDDD] text-[#0F1B29] hover:bg-[#DDDDDD]/40 cursor-pointer"
           >
             {isMobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -258,7 +247,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Mobile Drawer/Menu */}
       {isMobileMenuOpen && (
-        <div className="md:hidden bg-[#ECF8F8] border-b border-[#DDDDDD] px-4 pt-2 pb-4 space-y-2 animate-in slide-in-from-top-4 duration-200">
+        <div className="lg:hidden bg-[#ECF8F8] border-b border-[#DDDDDD] px-4 pt-2 pb-4 space-y-2 animate-in slide-in-from-top-4 duration-200">
           <nav className="flex flex-col space-y-1">
             {navItems.map((item) => (
               <button

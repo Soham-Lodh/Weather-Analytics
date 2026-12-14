@@ -42,14 +42,14 @@ function minutes(value: number, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
-const INGEST_INTERVAL = minutes(Number(process.env.INGEST_INTERVAL_MIN), 15) * 60_000;
-const RECONCILE_INTERVAL = minutes(Number(process.env.RECONCILE_INTERVAL_MIN), 60) * 60_000;
+const INGEST_INTERVAL = minutes(Number(process.env.INGEST_INTERVAL_MIN), 5) * 60_000;
+const RECONCILE_INTERVAL = minutes(Number(process.env.RECONCILE_INTERVAL_MIN), 10) * 60_000;
 const LIFECYCLE_INTERVAL = minutes(Number(process.env.LIFECYCLE_INTERVAL_MIN), 30) * 60_000;
 const EMBEDDING_INTERVAL = minutes(Number(process.env.EMBEDDING_INTERVAL_MIN), 360) * 60_000;
 const NOTIFICATION_INTERVAL = minutes(Number(process.env.NOTIFICATION_INTERVAL_MIN), 5) * 60_000;
 const DISCOVERY_INTERVAL = minutes(Number(process.env.PAST_DISCOVERY_INTERVAL_MIN), 720) * 60_000;
 /** Citizen reports are time-sensitive: verify quickly so warnings reach users. */
-const CITIZEN_INTERVAL = minutes(Number(process.env.CITIZEN_VERIFICATION_INTERVAL_MIN), 2) * 60_000;
+const CITIZEN_INTERVAL = minutes(Number(process.env.CITIZEN_VERIFICATION_INTERVAL_MIN), 1) * 60_000;
 
 const SCHEDULED_JOBS: ScheduledJob[] = [
   { name: 'ingestion', intervalMs: INGEST_INTERVAL, run: () => runIngestionJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },

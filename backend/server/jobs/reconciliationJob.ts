@@ -1,6 +1,7 @@
-import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
+import { readPages, supabaseRest, isSupabaseConfigured } from '../db/supabase';
 import { verificationFromSignals, severityValue } from '../lib/verification';
-import { startJobRun, finishJobRun, type JobResult } from './jobRunner';
+import { cache } from '../lib/cache';
+import { runPresentJob, safeJobError, type JobResult } from './jobRunner';
 
 /**
  * Reconciliation re-evaluates each active canonical event against all of its
@@ -18,15 +19,10 @@ import { startJobRun, finishJobRun, type JobResult } from './jobRunner';
 const EVENT_BATCH = 60;
 const PATCH_CONCURRENCY = 8;
 
-/** Canonical verification computed from a set of source definitions. */
-function verifyFromDefinitions(
-  definitions: Array<{ source_type: string; trust_weight: number }>,
-) {
-  return verificationFromSignals(
-    definitions.map((d) => ({
-      source: { source_type: d.source_type as never, trust_weight: Number(d.trust_weight) },
-    })),
-  );
+interface EvidenceLink {
+  event_id: string;
+  source_id: string;
+  source_observations: { publisher: string; published_at: string; source_url: string } | null;
 }
 
 /** Severity inferred from an observation's stored text (most conservative wins). */
@@ -53,7 +49,7 @@ async function patchPool(
         });
         updated += 1;
       } catch (err) {
-        console.warn(`[reconcile] patch ${item.id} failed:`, (err as Error).message.slice(0, 160));
+        console.warn(`[reconcile] patch ${item.id} failed:`, safeJobError(err).slice(0, 160));
       }
     }
   });
@@ -61,8 +57,11 @@ async function patchPool(
   return updated;
 }
 
-export async function runReconciliationJob(): Promise<JobResult> {
-  const runId = await startJobRun('reconciliation');
+export function runReconciliationJob(): Promise<JobResult> {
+  return runPresentJob('reconciliation', execute);
+}
+
+async function execute(): Promise<JobResult> {
   const result: JobResult = {
     jobType: 'reconciliation',
     status: 'COMPLETED',
@@ -75,19 +74,16 @@ export async function runReconciliationJob(): Promise<JobResult> {
   if (!isSupabaseConfigured()) {
     result.status = 'FAILED';
     result.errorMessage = 'Supabase is not configured';
-    if (runId) await finishJobRun(runId, result);
     return result;
   }
 
   try {
-    // 1. Fetch all active-ish events in one request.
-    const events = await supabaseRest<Array<{ id: string; severity: string }>>(
-      'canonical_events?status=in.(DEVELOPING,ACTIVE,UPDATING)&select=id,severity&limit=500',
-      { method: 'GET' },
+    // Dedicated CAP and citizen decisions must survive generic rescoring.
+    const events = await readPages<{ id: string; severity: string }>(
+      `canonical_events?status=in.(DEVELOPING,ACTIVE,UPDATING)&verification_method=eq.SOURCE_WEIGHTED&present_until=gt.${new Date().toISOString()}&select=id,severity&order=id.asc`,
     );
     result.recordsProcessed = events.length;
     if (events.length === 0) {
-      if (runId) await finishJobRun(runId, result);
       return result;
     }
 
@@ -99,10 +95,9 @@ export async function runReconciliationJob(): Promise<JobResult> {
       const batch = events.slice(offset, offset + EVENT_BATCH);
       const ids = batch.map((e) => e.id);
 
-      const links = await supabaseRest<Array<{ event_id: string; source_id: string }>>(
-        `event_sources?event_id=in.(${ids.join(',')})&select=event_id,source_id&limit=5000`,
-        { method: 'GET' },
-      ).catch(() => []);
+      const links = await readPages<EvidenceLink>(
+        `event_sources?event_id=in.(${ids.join(',')})&select=event_id,source_id,source_observations(publisher,published_at,source_url)&order=event_id.asc,source_id.asc,source_observation_id.asc`,
+      );
 
       if (links.length === 0) continue;
 
@@ -111,11 +106,11 @@ export async function runReconciliationJob(): Promise<JobResult> {
       const definitions = await supabaseRest<Array<{ id: string; source_type: string; trust_weight: number }>>(
         `source_definitions?id=in.(${sourceIds.join(',')})&select=id,source_type,trust_weight&limit=1000`,
         { method: 'GET' },
-      ).catch(() => []);
+      );
       const defById = new Map(definitions.map((d) => [d.id, d]));
 
       // Group links per event.
-      const linksByEvent = new Map<string, Array<{ source_id: string }>>();
+      const linksByEvent = new Map<string, EvidenceLink[]>();
       for (const link of links) {
         const list = linksByEvent.get(link.event_id) || [];
         list.push(link);
@@ -131,7 +126,12 @@ export async function runReconciliationJob(): Promise<JobResult> {
           .filter((d): d is { id: string; source_type: string; trust_weight: number } => Boolean(d));
         if (eventDefs.length === 0) continue;
 
-        const verification = verifyFromDefinitions(eventDefs);
+        const byArticle = new Map(eventLinks.map(link => [link.source_observations?.source_url || link.source_id, link]));
+        const verification = verificationFromSignals([...byArticle.values()].map(link => ({
+          source: (defById.get(link.source_id) as Parameters<typeof verificationFromSignals>[0][number]['source']) ?? null,
+          publisher: link.source_observations?.publisher,
+          publishedAt: link.source_observations?.published_at,
+        })));
         const patch: Record<string, unknown> = {
           verification_status: verification.status,
           verification_score: verification.score,
@@ -146,6 +146,10 @@ export async function runReconciliationJob(): Promise<JobResult> {
 
     // 3. Apply verification patches with bounded concurrency.
     result.recordsUpdated = await patchPool(patches);
+    if (result.recordsUpdated < patches.length) {
+      result.status = 'PARTIAL';
+      result.recordsRejected += patches.length - result.recordsUpdated;
+    }
 
     // 4. Severity resolution is a separate bounded pass (only for events that
     //    still have Unknown severity and attached observations).
@@ -186,9 +190,9 @@ export async function runReconciliationJob(): Promise<JobResult> {
     }
   } catch (err) {
     result.status = 'FAILED';
-    result.errorMessage = (err as Error).message;
+    result.errorMessage = safeJobError(err);
   }
 
-  if (runId) await finishJobRun(runId, result);
+  if (result.recordsUpdated) cache.invalidate('present');
   return result;
 }
