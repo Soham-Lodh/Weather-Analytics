@@ -721,7 +721,9 @@ async function processCluster(
   // (hazard + specific place + recent window); a match promotes the cluster.
   if (!isStrongCluster && !linkedEventId) {
     cluster.reports = cluster.reports.filter(r => r.due);
-    if (category !== 'General Alert' && !claimExternalLookup()) return;
+    const { city, district, state } = extractLocationsFromText(cluster.reports.map(r => r.report_text).join(' ').slice(0, 600));
+    const needsSearch = category !== 'General Alert' && [city, district].some(p => p && p.toLowerCase() !== state?.toLowerCase());
+    if (needsSearch && !claimExternalLookup()) return;
     await eachReport(cluster.reports, async report => {
       const rows = await supabaseRest<{id:string}[]>(`citizen_reports?id=eq.${report.id}&status=in.(PENDING,VERIFYING)&select=id`, {
         method: 'PATCH', body: JSON.stringify({ status: 'VERIFYING', verification_phase: 'CHECKING',

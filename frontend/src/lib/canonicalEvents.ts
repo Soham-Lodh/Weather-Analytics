@@ -52,7 +52,7 @@ export function canonicalEventToSachetAlert(event: CanonicalEventDto): SachetAle
     const a = event.official;
     return {
       ...a, stale: event.stale, id: event.id, identifier: event.eventKey, state: event.state,
-      description: [a.description, a.translation && 'English translation · ' + a.translation,
+      description: [a.description, a.originalHeadline, a.translation && 'English translation · ' + a.translation,
         a.approximate && 'Approximate map location', event.stale && 'Cached bulletin · source unavailable'].filter(Boolean).join('\n\n'),
       instruction: a.instruction || 'See the linked SACHET bulletin for instructions.',
     };

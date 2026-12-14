@@ -54,6 +54,7 @@ export interface SachetAlert {
   circles?: AlertCircle[];
   approximate?: boolean;
   stale?: boolean;
+  originalHeadline?: string;
   translation?: string;
   indexVersion?: string;
   polygon?: AlertPolygon;

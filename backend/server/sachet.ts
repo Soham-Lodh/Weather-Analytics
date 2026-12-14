@@ -168,20 +168,29 @@ function fromCap(root: any, point?: [number, number]): SachetAlert[] {
   if (!/^actual$/i.test(asString(root?.status, 'Actual')) ||
       !/^public$/i.test(asString(root?.scope, 'Public')) ||
       !/^(alert|update)$/i.test(asString(root?.msgType, 'Alert'))) return [];
-  const infos = asArray(root.info);
+  const infos = asArray(root.info).filter(i => {
+    const start = instant(i?.effective) || instant(root.sent);
+    const end = instant(i?.expires);
+    return start && end && end > start && Date.parse(end) > Date.now();
+  });
   const info = infos.find(i => /^en\b/i.test(i?.language)) || infos[0];
   if (!info) return [];
   const identifier = capId(root.identifier);
   const effective = instant(info.effective) || instant(root.sent);
   const expires = instant(info.expires);
   if (!identifier || !effective || !expires || expires <= effective) return [];
-  const areas = asArray(info.area);
+  // Multiple info blocks can partition a bulletin by area or language.
+  // Never extend a region past its own validity window.
+  const sameWindow = infos.filter(i =>
+    (instant(i.effective) || instant(root.sent)) === effective && instant(i.expires) === expires);
+  const areas = [...new Map(sameWindow.flatMap(i => asArray(i.area))
+    .filter(Boolean).map(area => [JSON.stringify(area), area])).values()];
   const areaDesc = areas.map(a => asString(a?.areaDesc)).filter(Boolean).join('; ') || 'Designated warning zone';
   const polygons = areas.flatMap(a => asArray(a?.polygon)).map(parseCapPolygon).filter(p => p !== undefined);
   const circles = areas.flatMap(a => asArray(a?.circle)).map(parseCapCircle).filter(c => c !== undefined);
   const [polygon] = polygons;
   const [circle] = circles;
-  const params = new Map(asArray(info.parameter).map(p => [asString(p.valueName).toLowerCase(), asString(p.value)]));
+  const params = new Map(asArray(info.parameter).filter(Boolean).map(p => [asString(p.valueName).toLowerCase(), asString(p.value)]));
   if (params.has('country') && !/^(india|in|ind)$/i.test(params.get('country')!)) return [];
   const centroid = point || calculateCentroid(polygon, circle);
   const event = asString(info.event) || 'General Alert';
@@ -243,11 +252,16 @@ async function readFeed(url: string, timeoutMs = 9000): Promise<string> {
 // Some servers transform rss_india.xml into HTML. Resolve only the official
 // bulletin identifiers, never arbitrary URLs or invented 24-hour RSS expiries.
 export async function readCapFeed(body: string, cancelled = new Set<string>()): Promise<SachetAlert[]> {
-  if (!/<html[\s>]/i.test(body) && XMLValidator.validate(body) !== true) throw new Error('Malformed SACHET XML');
-  const parsed = xmlParser.parse(body);
+  // The XSL output contains unclosed HTML tags. Treating it as XML can
+  // exceed the parser's nesting limit before we even reach the first link.
+  const html = /<html[\s>]/i.test(body);
+  if (!html && XMLValidator.validate(body) !== true) throw new Error('Malformed SACHET XML');
+  const parsed = html ? {} : xmlParser.parse(body);
   const roots: any[] = [...asArray(parsed.alert)];
   for (const item of asArray(parsed.rss?.channel?.item)) {
-    if (item.alert) roots.push(...asArray(item.alert));
+    if (typeof item.alert === 'string' && /<([\w-]+:)?alert[\s>]/.test(item.alert)) {
+      if (XMLValidator.validate(item.alert) === true) roots.push(...asArray(xmlParser.parse(item.alert).alert));
+    } else if (item.alert) roots.push(...asArray(item.alert));
     else if (item.info) roots.push(item);
     else if (item.expires && item.title) roots.push({
       identifier: item.identifier || item.guid?.['#text'] || item.guid || item.link,
@@ -259,7 +273,7 @@ export async function readCapFeed(body: string, cancelled = new Set<string>()): 
   for (const root of roots) ids.delete(capId(root?.identifier));
   const pending = [...ids];
   let failures = 0;
-  const deadline = Date.now() + 25000;
+  const deadline = Date.now() + 18000;
   await Promise.all(Array.from({ length: Math.min(6, pending.length) }, async () => {
     while (pending.length && Date.now() < deadline) {
       const id = pending.shift()!;
@@ -310,7 +324,11 @@ async function fetchSnapshot(): Promise<Snapshot> {
     const rows = JSON.parse(await readFeed(sourceUrl));
     alerts = parseSachetIndex(rows);
     rawCount = rows.length;
-    complete = rows.every((r: any) => r?.identifier && instant(r.effective_start_time) && instant(r.effective_end_time));
+    complete = rows.every((r: any) => {
+      const start = instant(r?.effective_start_time);
+      const end = instant(r?.effective_end_time);
+      return r?.identifier && start && end && end > start;
+    });
     for (const r of rows) if (r?.msgType === 'Cancel') cancelled.add(capId(r.identifier));
   } catch (error) {
     console.warn('[SACHET] index unavailable, trying CAP:', (error as Error).message);
@@ -349,7 +367,7 @@ export async function getSachetAlerts(clientEtag?: string) {
     }
     return cancelled.has(a.identifier) || isAlertExpired(a) ? [] : [a];
   });
-  const etag = '"' + contentHash(JSON.stringify(alerts)) + '"';
+  const etag = '"' + contentHash(JSON.stringify([alerts, data.complete, cacheStatus === 'FALLBACK_SNAPSHOT'])) + '"';
   return { ...data, cancelled: [...cancelled], alerts, etag, isModified: clientEtag !== etag, cacheStatus };
 }
 
@@ -377,13 +395,25 @@ export async function enrichSachet(alerts: SachetAlert[], cancelled: string[]): 
         if (/^\d+$/.test(id)) {
           const root = xmlParser.parse(await readFeed(bulletinUrl(id), 5000)).alert;
           if (capId(root?.identifier) !== id) throw new Error('Unexpected CAP identity');
+          if (root.msgType === 'Update' && root.status === 'Actual' && root.scope === 'Public') {
+            for (const ref of asString(root.references).split(/\s+/)) {
+              const previous = capId(ref.split(',')[1]);
+              if (previous && previous !== id) cancelled.push(previous);
+            }
+          }
           if ((root.status && root.status !== 'Actual') || (root.scope && root.scope !== 'Public') || root.msgType === 'Cancel') {
             details.set(id, { alert: base, withdrawn: true, until: Date.now() + 300000 });
             cancelled.push(id);
             continue;
           }
           const [cap] = fromCap(root, base.centroid);
-          if (cap) alert = { ...cap, indexVersion: base.indexVersion };
+          if (cap) {
+            alert = { ...cap, indexVersion: base.indexVersion,
+              originalHeadline: base.headline !== cap.headline ? base.headline : undefined,
+              instruction: cap.instruction || base.instruction,
+              areaDesc: cap.areaDesc === 'Designated warning zone' ? base.areaDesc : cap.areaDesc,
+            };
+          }
           else if (root.info && asArray(root.info).every(info => instant(info.expires) && Date.parse(info.expires) <= Date.now())) {
             details.set(id, { alert: base, withdrawn: true, until: Date.now() + 300000 });
             cancelled.push(id);
@@ -406,6 +436,11 @@ export async function enrichSachet(alerts: SachetAlert[], cancelled: string[]): 
       if (alert.polygon || alert.circle) details.set(id, { alert, until: Date.now() + 600000 });
     }
   }));
+  for (const base of alerts) {
+    if (cancelled.includes(base.identifier)) {
+      details.set(base.identifier, { alert: base, withdrawn: true, until: Date.now() + 300000 });
+    }
+  }
   return records.filter(a => !cancelled.includes(a.identifier) && !isAlertExpired(a));
 }
 

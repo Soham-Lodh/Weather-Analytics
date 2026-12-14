@@ -73,7 +73,13 @@ export async function persistSachetBatch(alerts: SachetAlert[], sourceId: string
       event_id: e.id, source_id: sourceId, source_observation_id: ids.get(e.event_key), citation_id: 'S-' + ids.get(e.event_key)!.slice(0,8),
     })))),
   ]);
-  console.info(JSON.stringify({ stage: 'sachet.persist', observations: observations.length, events: canonical.map(e =>
-    ({ id: e.id, key: e.event_key, verified: 'OFFICIAL_VERIFIED' })) }));
+  const byKey = new Map(events.map(e => [e.eventKey, e]));
+  console.info(JSON.stringify({ stage: 'sachet.persist', observations: observations.length, retrieved,
+    events: canonical.map(e => {
+      const event = byKey.get(e.event_key)!;
+      return { id: e.id, key: e.event_key, verified: event.verificationStatus, effective: event.startedAt,
+        expires: event.presentUntil, point: event.latitude != null, polygons: event.official?.polygons?.length,
+        circles: event.official?.circles?.length };
+    }) }));
   return canonical.filter(e => Date.parse(e.created_at) >= Date.parse(retrieved)).length;
 }

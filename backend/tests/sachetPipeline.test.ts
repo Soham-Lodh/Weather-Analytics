@@ -87,7 +87,7 @@ test('50 distinct index records reach Express without a DB, revalidate, survive 
 test('HTML-transformed RSS follows distinct official IDs only', async t => {
   const requests: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string) => { requests.push(url); return new Response(cap('123')); });
-  const alerts = await readCapFeed('<html><a href="FetchXMLFile?identifier=123">Link</a></html>');
+  const alerts = await readCapFeed('<html>' + '<br>'.repeat(500) + '<a href="FetchXMLFile?identifier=123">Link</a></html>');
   assert.equal(alerts[0].identifier, '123');
   assert.deepEqual(requests, ['https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=123']);
 });
@@ -133,4 +133,33 @@ test('news can correlate with official evidence, duplicated publisher cannot sel
     district: null, latitude: 20, longitude: 85, last_observed_at: iso(-2), started_at: iso(-10) }],
     { title: 'Flood affects Odisha', eventType: 'Flood', lat: 20, lng: 85, observedAt: iso(-3) });
   assert.equal(match?.id, 'official');
+});
+
+test('regional and English CAP information preserve distinct areas in the same validity window', async () => {
+  const original = cap('900');
+  const regional = original.match(/<cap:info>[\s\S]*?<\/cap:info>/)![0]
+    .replace('en-IN', 'hi-IN').replace('Flood', 'बाढ़')
+    .replace(/<cap:area>[\s\S]*<\/cap:area>/, '<cap:area><cap:areaDesc>C</cap:areaDesc></cap:area>');
+  const [a] = await readCapFeed(original.replace('<cap:info>', regional + '<cap:info>'));
+  assert.equal(a.event, 'Flood');
+  assert.match(a.areaDesc, /C/);
+  assert.equal(a.polygons?.length, 1);
+  assert.equal(a.circles?.length, 1);
+});
+
+test('admin report API rejects guests and authenticated non-admins, ignoring client claims', async t => {
+  process.env.SUPABASE_URL = 'https://db.test';
+  process.env.SUPABASE_SECRET_KEY = 'fixture';
+  const local = fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string) => Response.json(
+    url.includes('/auth/v1/user') ? {id:'fixture',role:'admin'} : [{role:'user'}]));
+  const app = createApp({serveStatic:false});
+  app.set('env', 'test');
+  const server = app.listen(0);
+  t.after(() => { server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const url = 'http://127.0.0.1:' + addr.port + '/api/admin/reports';
+  assert.equal((await local(url)).status, 401);
+  assert.equal((await local(url, {headers:{Authorization:'Bearer fixture'}})).status, 403);
 });
