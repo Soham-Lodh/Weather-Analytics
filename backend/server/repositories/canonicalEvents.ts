@@ -160,9 +160,10 @@ export async function listActiveCanonicalEvents(): Promise<CanonicalEventListRes
   }
   const stored = database.status === 'fulfilled' ? toDtoList(database.value) : [];
   const byKey = new Map(stored.map(e => [e.eventKey, e]));
+  const current = new Set<string>();
   if (feed) {
     const official = feed.alerts.map(a => officialEvent(a, feed.lastUpdated));
-    const current = new Set(official.map(e => e.eventKey));
+    for (const e of official) current.add(e.eventKey);
     if (feed.complete && feed.cacheStatus !== 'FALLBACK_SNAPSHOT') {
       for (const e of stored) {
         if (e.verificationMethod === 'SACHET_CAP' && !current.has(e.eventKey)) byKey.delete(e.eventKey);
@@ -183,7 +184,7 @@ export async function listActiveCanonicalEvents(): Promise<CanonicalEventListRes
   const items = [...byKey.values()];
   for (const e of items) {
     if (e.verificationMethod === 'SACHET_CAP' &&
-      (!feed || feed.cacheStatus === 'FALLBACK_SNAPSHOT' || (!feed.complete && !feed.alerts.some(a => 'sachet-' + a.identifier === e.eventKey)))) e.stale = true;
+      (!feed || feed.cacheStatus === 'FALLBACK_SNAPSHOT' || (!feed.complete && !current.has(e.eventKey)))) e.stale = true;
   }
   console.info(JSON.stringify({stage: 'present', stored: stored.length, visible: items.length,
     official: items.filter(e => e.verificationMethod === 'SACHET_CAP').length, degraded: !!notices.length}));
@@ -199,10 +200,7 @@ export async function listArchivedCanonicalEvents(limit = 200): Promise<Canonica
 
   const rows = await supabaseRest<CanonicalEventRow[]>(
     `past_canonical_events?select=${VIEW_SELECT}&${publicVerificationFilter()}&order=started_at.desc.nullslast&limit=${limit}`,
-  ).catch((error: Error) => {
-    console.warn('[canonicalEvents] archive listing failed:', error.message);
-    return [] as CanonicalEventRow[];
-  });
+  );
   const items = toDtoList(rows);
   return { items, count: items.length, retrievedAt: new Date().toISOString(), cacheStatus: 'SUPABASE' };
 }

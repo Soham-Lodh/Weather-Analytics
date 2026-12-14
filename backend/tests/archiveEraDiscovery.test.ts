@@ -9,3 +9,17 @@ test('1990s archive filter returns era-discovered disasters without requiring RS
   assert.ok(items.every((item) => item.decade === '1990s'));
   assert.ok(items.every((item) => item.eventDate));
 });
+
+test('RSS outage only returns matching historical dossiers with their catalog provenance', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  const items = await buildFilteredIndiaArchive(1, {
+    decadeFilter: '1990s', categoryFilter: 'Cyclone', stateFilter: 'Odisha',
+  });
+  assert.equal(items.length, 1);
+  assert.ok(items[0].sources.length);
+  assert.ok(items[0].retrievalMetadata.queriesExecuted.includes('historical_catalog'));
+  const unsupported = await buildFilteredIndiaArchive(1, {
+    decadeFilter: '1990s', categoryFilter: 'Landslide', stateFilter: 'Uttarakhand',
+  });
+  assert.deepEqual(unsupported, []);
+});

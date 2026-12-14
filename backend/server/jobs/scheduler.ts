@@ -1,4 +1,4 @@
-import { isSupabaseConfigured } from '../db/supabase';
+import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
 import { runIngestionJob } from './ingestionJob';
 import { runReconciliationJob } from './reconciliationJob';
 import { runLifecycleJob } from './lifecycleJob';
@@ -62,7 +62,7 @@ const SCHEDULED_JOBS: ScheduledJob[] = [
 ];
 
 const runningNow = new Set<string>();
-let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+let schedulerTimer: ReturnType<typeof setTimeout> | null = null;
 let schedulerTickTimer: ReturnType<typeof setInterval> | null = null;
 
 /** Max consecutive-failure backoff (30 min) — slow down, never stop. */
@@ -73,6 +73,20 @@ function effectiveIntervalMs(job: ScheduledJob): number {
   if (job.consecutiveFailures <= 0) return job.intervalMs;
   const backoff = Math.min(job.intervalMs * 2 ** Math.min(job.consecutiveFailures, 5), MAX_FAILURE_BACKOFF_MS);
   return Math.max(backoff, job.intervalMs);
+}
+
+// Render cold starts and the external cron can both trigger the same
+// expensive maintenance work. Respect the last successful run across restarts.
+// Live alerts and citizen verification always keep their original cadence.
+export async function recentMaintenanceRun(name: string, now = Date.now()): Promise<number | null> {
+  if (name !== 'embedding' && name !== 'past_discovery') return null;
+  const interval = name === 'embedding' ? EMBEDDING_INTERVAL : DISCOVERY_INTERVAL;
+  const since = encodeURIComponent(new Date(now - interval).toISOString());
+  const [last] = await supabaseRest<{ finished_at: string }[]>(
+    `job_runs?job_type=eq.${name}&status=eq.COMPLETED&finished_at=gt.${since}&select=finished_at&order=finished_at.desc&limit=1`,
+  ).catch(() => []);
+  const finished = Date.parse(last?.finished_at);
+  return finished > now - interval && finished <= now ? finished : null;
 }
 
 /** Ticks every minute and runs any job whose interval has elapsed. */
@@ -87,9 +101,14 @@ function tick(): void {
 
     runningNow.add(job.name);
     const startedAt = now;
-    job
-      .run()
-      .then((result) => {
+    let completedAt: number | null = null;
+    recentMaintenanceRun(job.name, now)
+      .then(async last => {
+        if (last) {
+          completedAt = last;
+          return;
+        }
+        const result = await job.run();
         const summary = (result as { status?: string; recordsCreated?: number; recordsUpdated?: number; errorMessage?: string }) || {};
         const failed = summary.status === 'FAILED';
         if (failed) job.consecutiveFailures += 1;
@@ -109,7 +128,7 @@ function tick(): void {
         );
       })
       .finally(() => {
-        job.lastRunAt = Date.now();
+        job.lastRunAt = completedAt ?? Date.now();
         runningNow.delete(job.name);
       });
   }
@@ -124,8 +143,8 @@ export function startJobScheduler(): void {
     `[scheduler] started: ingest ${INGEST_INTERVAL / 60000}min · reconcile ${RECONCILE_INTERVAL / 60000}min · lifecycle ${LIFECYCLE_INTERVAL / 60000}min · notifications ${NOTIFICATION_INTERVAL / 60000}min · embeddings ${EMBEDDING_INTERVAL / 60000}min · past-discovery ${DISCOVERY_INTERVAL / 60000}min · citizen ${CITIZEN_INTERVAL / 60000}min`,
   );
 
-  const startupTimer = setTimeout(tick, STARTUP_DELAY_MS);
-  if (typeof startupTimer.unref === 'function') startupTimer.unref();
+  schedulerTimer = setTimeout(tick, STARTUP_DELAY_MS);
+  if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
   schedulerTickTimer = setInterval(tick, 60_000);
   // Deliberately NOT unref'd in production web process: the tick interval is
   // the platform's primary scheduler and must keep the Render service alive
@@ -134,7 +153,7 @@ export function startJobScheduler(): void {
 }
 
 export function stopJobScheduler(): void {
-  if (schedulerTimer) { clearInterval(schedulerTimer); schedulerTimer = null; }
+  if (schedulerTimer) { clearTimeout(schedulerTimer); schedulerTimer = null; }
   if (schedulerTickTimer) { clearInterval(schedulerTickTimer); schedulerTickTimer = null; }
 }
 

@@ -25,7 +25,7 @@ import {
 } from './repositories/canonicalEvents';
 import type { CanonicalEventDto, CanonicalEventListResponse } from './types/canonicalEvent';
 import { requireAdmin, requireAuth, optionalAuth } from './auth';
-import { supabaseRest, isSupabaseConfigured, getSupabaseUrl, SUPABASE_SECRET_KEY } from './db/supabase';
+import { supabaseRest, readPages, isSupabaseConfigured, getSupabaseUrl, SUPABASE_SECRET_KEY } from './db/supabase';
 import { cache } from './lib/cache';
 import { isEmbeddingAvailable, getEmbeddingDimensions } from './lib/embedding';
 import {
@@ -61,7 +61,7 @@ import {
 import { researchHistoricalDisaster, titleCaseEventName, type PersistedResearch } from './lib/researchOrchestrator';
 import { classifyChatIntent } from './lib/chatIntent';
 import { runPastDiscoveryJob } from './jobs/pastDiscoveryJob';
-import { getSchedulerStatus } from './jobs/scheduler';
+import { getSchedulerStatus, recentMaintenanceRun } from './jobs/scheduler';
 import { scoreReportRisk } from './lib/reportRisk';
 import {
   REPORT_MAX_ACCURACY_METERS,
@@ -73,7 +73,7 @@ import {
 } from './lib/platformConfig';
 import { assessReportText, assessGibberish } from './lib/reportQuality';
 import { suggestSimilarEvents } from './lib/fuzzyMatch';
-import { computeInsights, type InsightsPayload } from './lib/insights';
+import { computeInsights } from './lib/insights';
 import type { SourceKey } from './lib/sourceRegistry';
 import { runIngestionJob } from './jobs/ingestionJob';
 import { runReconciliationJob } from './jobs/reconciliationJob';
@@ -119,24 +119,16 @@ async function getEventClaims(eventId: string): Promise<Record<string, string[]>
   return claims;
 }
 
-/**
- * Batched claims projection for list surfaces (archive). One filtered query
- * per 200-event batch replaces the previous N per-item queries (N+1): 100
- * items cost 1 request instead of 100+.
- */
-async function getEventClaimsBatched(eventIds: string[]): Promise<Map<string, Record<string, string[]>>> {
+// Cap each filter at 100 IDs and page the matching rows independently.
+async function getEventClaimsBatched(eventIds: string[], onFailure: () => void): Promise<Map<string, Record<string, string[]>>> {
   const byEvent = new Map<string, Record<string, string[]>>();
   if (!isSupabaseConfigured() || eventIds.length === 0) return byEvent;
   for (const id of eventIds) byEvent.set(id, {});
 
-  const BATCH_SIZE = 200;
-  for (let offset = 0; offset < eventIds.length; offset += BATCH_SIZE) {
-    const batch = eventIds.slice(offset, offset + BATCH_SIZE);
-    const inFilter = batch.map((id) => `"${id}"`).join(',');
-    const rows = await supabaseRest<Array<{ event_id: string; claim_type: string; claim_value: string }>>(
-      `canonical_event_claims?event_id=in.(${encodeURIComponent(inFilter)})&select=event_id,claim_type,claim_value`,
-      { method: 'GET' },
-    ).catch(() => [] as Array<{ event_id: string; claim_type: string; claim_value: string }>);
+  for (const ids of eventIdFilters(eventIds)) {
+    const rows = await readPages<{ event_id: string; claim_type: string; claim_value: string }>(
+      `canonical_event_claims?event_id=in.(${ids})&select=event_id,claim_type,claim_value&order=event_id.asc,id.asc`,
+    ).catch(() => { onFailure(); return []; });
 
     for (const row of rows) {
       const claims = byEvent.get(row.event_id);
@@ -416,35 +408,39 @@ function queryMatchesBundle(query: string, bundle: EvidenceBundle): boolean {
 // ---------------------------------------------------------------------------
 
 async function presentEvents(): Promise<CanonicalEventListResponse> {
-  const cached = cache.get<CanonicalEventListResponse>('present', 'active:list');
-  const result = cached ?? await listActiveCanonicalEvents();
-  if (!cached) cache.set('present', 'active:list', result, Math.min(cache.getTTL('present'), 45));
-  const items = result.items.filter(e => !e.presentUntil || Date.parse(e.presentUntil) > Date.now());
-  return { ...result, items, count: items.length };
+  const result = await cache.getOrLoad('present', 'active:list', Math.min(cache.getTTL('present'), 45),
+    listActiveCanonicalEvents, data => data.databaseReachable !== false);
+  const now = Date.now();
+  const items = result.items.filter(e => !e.presentUntil || Date.parse(e.presentUntil) > now);
+  return items.length === result.items.length ? result : { ...result, items, count: items.length };
 }
 
 router.get('/events/active', async (req: Request, res: Response) => {
   try {
-    applyActiveEventsCaching(res, req, await presentEvents());
+    sendPublicList(res, req, await presentEvents(), 'public, no-cache');
   } catch (error) {
     sendError(res, error);
   }
 });
 
-/**
- * Shared response policy for the active-events list: gzip-friendly caching
- * headers, a strong ETag derived from the payload, and 304 reuse when the
- * client already holds the current version (pollers send If-None-Match).
- */
-function applyActiveEventsCaching(res: Response, req: Request, result: CanonicalEventListResponse): void {
-  res.setHeader('Cache-Control', 'public, no-cache');
-  const etag = `"${createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 32)}"`;
-  res.setHeader('ETag', etag);
-  if (req.headers['if-none-match'] === etag) {
+// Lists are immutable snapshots. Reuse their wire representation until the
+// cache releases them or a Present expiry produces a new filtered snapshot.
+const encodedLists = new WeakMap<object, { body: string; etag: string }>();
+function sendPublicList(res: Response, req: Request, result: object, policy: string): void {
+  let encoded = encodedLists.get(result);
+  if (!encoded) {
+    const body = JSON.stringify(result);
+    const etag = `"${createHash('sha256').update(body).digest('hex').slice(0, 32)}"`;
+    encoded = { body, etag };
+    encodedLists.set(result, encoded);
+  }
+  res.setHeader('Cache-Control', policy);
+  res.setHeader('ETag', encoded.etag);
+  if (req.headers['if-none-match'] === encoded.etag) {
     res.status(304).end();
     return;
   }
-  res.json(result);
+  res.type('json').send(encoded.body);
 }
 
 router.get('/events/nearby', async (req: Request, res: Response) => {
@@ -748,6 +744,8 @@ async function persistRichEvidenceBundle(eventId: string | null | undefined, bun
     }),
   }).catch(() => undefined);
 
+  cache.invalidate('past');
+
   // 5. Index search document + vector embedding
   const docId = await upsertSearchDocument({
     documentType: 'canonical_event',
@@ -848,7 +846,10 @@ async function getPersistedEvidenceBundle(eventId: string): Promise<EvidenceBund
     { method: 'GET' },
   ).catch(() => []);
 
-  const raw = rows[0]?.content;
+  return parsePersistedBundle(rows[0]?.content, eventId);
+}
+
+function parsePersistedBundle(raw: string | undefined, eventId: string): EvidenceBundle | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as EvidenceBundle;
@@ -874,19 +875,32 @@ async function bundleForCanonicalEvent(event: CanonicalEventDto, preloadedClaims
   return canonicalEventToEvidenceBundle(event);
 }
 
-/**
- * Archive projection with batched claims: events that already carry claims are
- * projected inline; only claim-less events fall back to the per-event persisted
- * snapshot lookup, so the common case costs a constant number of queries.
- */
-async function bundleListForCanonicalEvents(events: CanonicalEventDto[]): Promise<EvidenceBundle[]> {
-  const claimsByEvent = await getEventClaimsBatched(events.map((event) => event.id));
-  return Promise.all(events.map(async (event) => {
-    const claims = claimsByEvent.get(event.id) || {};
-    if (Object.keys(claims).length > 0) return canonicalEventToEvidenceBundle(event, claims);
-    const stored = await getPersistedEvidenceBundle(event.id).catch(() => null);
-    return stored || canonicalEventToEvidenceBundle(event);
-  }));
+// Keep PostgREST URLs bounded even with a full page of UUIDs.
+function* eventIdFilters(ids: string[]) {
+  for (let i = 0; i < ids.length; i += 100) yield encodeURIComponent(ids.slice(i, i + 100).join(','));
+}
+
+async function bundleListForCanonicalEvents(events: CanonicalEventDto[]) {
+  let partial = false;
+  const onFailure = () => {
+    partial = true;
+    console.warn('[archive] Evidence lookup failed. Returning available records without caching.');
+  };
+  const claims = await getEventClaimsBatched(events.map(event => event.id), onFailure);
+  const missing = events.filter(event => !Object.keys(claims.get(event.id) ?? {}).length);
+  const snapshots = new Map<string, EvidenceBundle>();
+  for (const ids of eventIdFilters(missing.map(event => event.id))) {
+    const rows = await readPages<{ event_id: string; content: string }>(
+      `search_documents?event_id=in.(${ids})&document_type=eq.external_research&title=eq.${encodeURIComponent(RICH_BUNDLE_DOCUMENT_TITLE)}&select=event_id,content&order=updated_at.desc,id.asc`,
+    ).catch(() => { onFailure(); return []; });
+    for (const row of rows) {
+      if (snapshots.has(row.event_id)) continue;
+      const bundle = parsePersistedBundle(row.content, row.event_id);
+      if (bundle) snapshots.set(row.event_id, bundle);
+    }
+  }
+  const items = events.map(event => snapshots.get(event.id) ?? canonicalEventToEvidenceBundle(event, claims.get(event.id)));
+  return { items, partial };
 }
 
 async function persistExternalResearch(query: string, bundle: EvidenceBundle): Promise<void> {
@@ -1206,19 +1220,15 @@ router.get('/past/archive', async (req: Request, res: Response) => {
     const state = typeof req.query.state === 'string' && !/^all/i.test(req.query.state) ? req.query.state : undefined;
     const decade = typeof req.query.decade === 'string' && !/^all/i.test(req.query.decade) ? req.query.decade : undefined;
 
-    // Server-side cache: archive payloads are historical data with a 5-minute
-    // freshness contract (CACHE_PAST_TTL_SECONDS) and are expensive to project.
-    const cacheKey = `archive:${limit}:${category || 'all'}:${(state || 'all').toLowerCase()}:${decade || 'all'}`;
-    const payload = cache.get<{ items: EvidenceBundle[]; count: number; retrievedAt: string; cacheStatus: string }>('past', cacheKey);
-    if (payload) {
-      applyArchiveCaching(res, req, payload);
-      return;
-    }
-
-    const archive = await listArchivedCanonicalEvents(limit);
-    const items = await bundleListForCanonicalEvents(archive.items);
-
-    let filtered = items;
+    // Filters operate on the same ordered window. Cache one projection per
+    // limit rather than rebuilding it for each combination of filters.
+    const archive = await cache.getOrLoad('past', `archive:${limit}`, cache.getTTL('past'), async () => {
+      const page = await listArchivedCanonicalEvents(limit);
+      const { items, partial } = await bundleListForCanonicalEvents(page.items);
+      return { items, count: items.length, retrievedAt: page.retrievedAt, cacheStatus: page.cacheStatus,
+        ...(partial && { partial: true }) };
+    }, page => !page.partial);
+    let filtered = archive.items;
     if (category) filtered = filtered.filter((item) => item.disasterType === category);
     if (state) filtered = filtered.filter((item) => item.state.toLowerCase() === state.toLowerCase());
     if (decade) {
@@ -1229,25 +1239,12 @@ router.get('/past/archive', async (req: Request, res: Response) => {
       });
     }
 
-    const result = { items: filtered, count: filtered.length, retrievedAt: archive.retrievedAt, cacheStatus: archive.cacheStatus };
-    cache.set('past', cacheKey, result, cache.getTTL('past'));
-    applyArchiveCaching(res, req, result);
+    const result = filtered === archive.items ? archive : { ...archive, items: filtered, count: filtered.length };
+    sendPublicList(res, req, result, archive.partial ? 'no-store' : 'public, max-age=300');
   } catch (error) {
     sendError(res, error);
   }
 });
-
-/** Shared response policy for the archive list: caching headers + ETag/304. */
-function applyArchiveCaching(res: Response, req: Request, result: { items: EvidenceBundle[]; count: number; retrievedAt: string; cacheStatus: string }): void {
-  res.setHeader('Cache-Control', 'public, max-age=300');
-  const etag = `"${createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 32)}"`;
-  res.setHeader('ETag', etag);
-  if (req.headers['if-none-match'] === etag) {
-    res.status(304).end();
-    return;
-  }
-  res.json(result);
-}
 
 router.post('/past/search', async (req: Request, res: Response) => {
   try {
@@ -1493,22 +1490,11 @@ router.get('/geocode', async (req: Request, res: Response) => {
     if (!query) throw badRequest('Location query is required');
 
     const cacheKey = `geocode:${query.toLowerCase()}`;
-    const cached = cache.get<unknown>('geocode', cacheKey);
-    if (cached) {
-      res.setHeader('Cache-Control', 'public, max-age=600');
-      res.json(cached);
-      return;
-    }
-
-    // Resilient lookup: Nominatim primary, Photon fallback, timeout + retry on
-    // both. Nominatim's free tier (~1 req/s per IP) is shared with the
-    // ingestion jobs, so transient 429/5xx must degrade gracefully instead of
-    // surfacing "Geocoding service unavailable" to users.
-    const places = await geocodePlaces(query);
-    if (places === null) throw unavailable('Geocoding service temporarily unavailable, please try again in a moment');
-
-    const payload = { query, count: places.length, places, timestamp: new Date().toISOString() };
-    cache.set('geocode', cacheKey, payload, cache.getTTL('geocode'));
+    const payload = await cache.getOrLoad('geocode', cacheKey, cache.getTTL('geocode'), async () => {
+      const places = await geocodePlaces(query);
+      if (places === null) throw unavailable('Geocoding service temporarily unavailable, please try again in a moment');
+      return { query, count: places.length, places, timestamp: new Date().toISOString() };
+    });
     res.setHeader('Cache-Control', 'public, max-age=600');
     res.json(payload);
   } catch (error) {
@@ -2123,16 +2109,8 @@ router.get('/insights', async (req: Request, res: Response) => {
       ? req.query.eventType.trim().slice(0, 60)
       : undefined;
     const cacheKey = eventType ? `type:${eventType.toLowerCase()}` : 'global';
-    const cached = cache.get<InsightsPayload>('insights', cacheKey);
-    if (cached) {
-      res.setHeader('Cache-Control', 'public, max-age=600');
-      res.json(cached);
-      return;
-    }
-    const insights = await computeInsights(eventType);
-    if (insights.cacheStatus === 'MISS') {
-      cache.set('insights', cacheKey, insights, 600);
-    }
+    const insights = await cache.getOrLoad('insights', cacheKey, 600,
+      () => computeInsights(eventType), value => value.cacheStatus === 'MISS');
     res.setHeader('Cache-Control', 'public, max-age=600');
     res.json(insights);
   } catch (error) {
@@ -3011,6 +2989,11 @@ router.post('/jobs/:job', requireCronSecret, async (req: Request, res: Response)
   try {
     const job = ADMIN_JOB_MAP[req.params.job];
     if (!job) throw notFound(`Unknown job: ${req.params.job}`);
+    const maintenance = req.params.job === 'embeddings' ? 'embedding' : req.params.job === 'discovery' ? 'past_discovery' : null;
+    if (maintenance && await recentMaintenanceRun(maintenance)) {
+      res.json({ success: true, result: { jobType: maintenance, status: 'SKIPPED', reason: 'Recently completed' } });
+      return;
+    }
     const result = await job();
     const failed = ['FAILED', 'PARTIAL'].includes((result as {status: string}).status);
     res.status(failed ? 503 : 200).json({ success: !failed, result });
@@ -3023,28 +3006,21 @@ router.post('/jobs/:job', requireCronSecret, async (req: Request, res: Response)
 // Health: reflects reality, never reports configured when a check fails
 // ---------------------------------------------------------------------------
 
+router.get('/ready', (_req, res) => { res.setHeader('Cache-Control', 'no-store'); res.status(204).end(); });
+
 router.get('/health', async (_req: Request, res: Response) => {
   const checks: Record<string, { status: string; detail?: string }> = {};
 
-  // Database reachability check (real query, not a config flag).
-  if (isSupabaseConfigured()) {
-    try {
-      await supabaseRest('profiles?select=id&limit=1', { method: 'GET' });
-      checks.database = { status: 'operational' };
-    } catch (error) {
-      checks.database = { status: 'degraded', detail: (error as Error).message.slice(0, 120) };
-    }
-  } else {
-    checks.database = { status: 'not_configured' };
-  }
-
+  // The source probe itself verifies database reachability.
+  const sources = isSupabaseConfigured() ? await cache.getOrLoad('health', 'sources', 10, () =>
+    supabaseRest<{source_key:string;health_status:string;last_success_at:string}[]>(
+      'source_definitions?source_key=in.(sachet-cap,google-news-rss)&select=source_key,health_status,last_success_at',
+    )).catch(() => null) : null;
+  checks.database = { status: !isSupabaseConfigured() ? 'not_configured' : sources ? 'operational' : 'degraded' };
   checks.groqAI = { status: isGroqConfigured() ? 'configured' : 'not_configured' };
   checks.embedding = { status: isEmbeddingAvailable() ? 'configured' : 'not_configured' };
-  const sources = await supabaseRest<{source_key:string;health_status:string;last_success_at:string}[]>(
-    'source_definitions?source_key=in.(sachet-cap,google-news-rss)&select=source_key,health_status,last_success_at',
-  ).catch(() => []);
   const health = (key: string, disabled: boolean) => {
-    const row = sources.find(r => r.source_key === key);
+    const row = sources?.find(r => r.source_key === key);
     return { status: disabled ? 'disabled' : row?.health_status === 'UP' &&
       Date.now() - Date.parse(row.last_success_at) < 30 * 60000 ? 'operational' : 'degraded' };
   };

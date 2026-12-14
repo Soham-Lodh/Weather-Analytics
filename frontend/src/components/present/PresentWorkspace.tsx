@@ -1,3 +1,4 @@
+import 'leaflet/dist/leaflet.css';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   SachetAlert,
@@ -46,7 +47,6 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
 
   const [userLocation, setUserLocation] = useState<UserLocation | null>(null);
 
-  const [relevanceResults, setRelevanceResults] = useState<RelevanceResult[]>([]);
   const [shareAlert, setShareAlert] = useState<SachetAlert | null>(null);
   const [shareRelevance, setShareRelevance] = useState<RelevanceResult | null>(null);
   const etagRef = useRef<string | null>(null);
@@ -73,7 +73,7 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
   }, []);
 
   const fetchAlerts = async () => {
-    if (refreshing.current) return;
+    if (refreshing.current || document.hidden) return;
     refreshing.current = true;
     try {
       const headers: Record<string, string> = {};
@@ -135,15 +135,10 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
     };
   }, []);
 
-  // Run 5-Case Geospatial Relevance Engine whenever alerts or user location updates
-  useEffect(() => {
-    if (!offline && alerts.length > 0 && userLocation) {
-      const results = evaluateAllAlertsRelevance(alerts, userLocation);
-      setRelevanceResults(results);
-    } else {
-      setRelevanceResults([]);
-    }
-  }, [alerts, userLocation, offline]);
+  const relevanceResults = useMemo(() => !offline && userLocation
+    ? evaluateAllAlertsRelevance(alerts, userLocation) : [], [alerts, userLocation, offline]);
+  const coordinates = useMemo<[number, number] | undefined>(() =>
+    userLocation ? [userLocation.lat, userLocation.lng] : undefined, [userLocation]);
 
   // ---- Server-driven proximity alerts (spec section 1) ---------------------
   // The BACKEND decides whether the active disaster set intersects the user's
@@ -157,7 +152,10 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
     }
     setServerProximity(null);
     let cancelled = false;
+    let checking = false;
     const check = async () => {
+      if (checking || document.hidden) return;
+      checking = true;
       try {
         const location = userLocation && (userLocation.isCustomLookup || Date.now() - userLocation.timestamp < 30 * 60000) ? userLocation : null;
         const result = await fetchServerProximityAlerts(location, Boolean(user));
@@ -177,12 +175,16 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
           // Distinguish "no nearby disasters" from "the check failed" in logs
           console.warn('[present] proximity check failed:', (err as Error).message);
         }
+      } finally {
+        checking = false;
       }
     };
     void check();
+    document.addEventListener('visibilitychange', check);
     const timer = setInterval(check, 60_000);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', check);
       clearInterval(timer);
     };
   }, [user, userLocation]);
@@ -206,9 +208,9 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
   );
 
   // Nearby alerts for user location map
-  const nearbyAlerts = relevanceResults
+  const nearbyAlerts = useMemo(() => relevanceResults
     .filter((r) => r.status !== 'NOT_RELEVANT')
-    .map((r) => r.alert);
+    .map((r) => r.alert), [relevanceResults]);
 
   const matched = serverProximity && alerts.find(a =>
     !a.stale && !a.approximate && Date.parse(a.effective) <= Date.now() &&
@@ -305,7 +307,7 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
               alerts={displayAlerts}
               selectedAlertId={selectedAlert?.id || null}
               onSelectAlert={handleSelectAlert}
-              userCoordinates={userLocation ? [userLocation.lat, userLocation.lng] : undefined}
+              userCoordinates={coordinates}
             />
 
             {alerts.length > 0 && (

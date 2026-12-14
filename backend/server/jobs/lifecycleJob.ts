@@ -1,3 +1,4 @@
+import { cache } from '../lib/cache';
 import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
 import { runPresentJob, safeJobError, type JobResult } from './jobRunner';
 
@@ -155,5 +156,9 @@ async function execute(): Promise<JobResult> {
     result.errorMessage = safeJobError(err);
   }
 
+  if (result.recordsUpdated) {
+    cache.invalidate('past');
+    cache.invalidate('present');
+  }
   return result;
 }

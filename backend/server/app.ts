@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import compression from 'compression';
 import path from 'path';
+import { existsSync } from 'node:fs';
 import apiRouter from './routes';
 
 export type AppMode = 'dev' | 'production' | 'vercel';
@@ -82,8 +83,10 @@ export function createApp(options: CreateAppOptions = {}) {
   if (serveStatic) {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
+    const hasRoutePages = existsSync(path.join(distPath, 'private.html'));
     app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      const page = ['/present', '/past', '/team'].includes(req.path) ? req.path.slice(1) : 'private';
+      res.sendFile(path.join(distPath, hasRoutePages ? page + '.html' : 'index.html'));
     });
   }
 

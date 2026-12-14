@@ -6,7 +6,8 @@ import {
   NewsArticle,
   DisasterCategory,
 } from './types/disaster';
-import type { HistoricalDisasterItem } from './data/historicalDisasters';
+import { cache } from './lib/cache';
+import { HISTORICAL_DISASTERS_CATALOG, type HistoricalDisasterItem } from './data/historicalDisasters';
 import {
   deduplicateNewsArticles,
   extractCasualtyNumericClaims,
@@ -24,7 +25,6 @@ import {
 import { coerceIsoDate, formatDisasterDate } from './lib/dateFormat';
 import { searchGoogleNews } from './googleNews';
 
-const evidenceBundleCache = new Map<string, { expiresAt: number; bundle: EvidenceBundle }>();
 const recentArchiveCache = new Map<string, { expiresAt: number; items: HistoricalDisasterItem[] }>();
 const eraDiscoveryCache = new Map<string, { expiresAt: number; events: EraDisasterSeed[] }>();
 let recentArchiveWarmupStarted = false;
@@ -1052,13 +1052,31 @@ function makeEvidenceTimeline(sources: CitedSource[], eventDate?: string): Timel
   return steps.slice(0, 6);
 }
 
+// Keep query order stable for ranking and citation IDs while overlapping
+// independent RSS reads. Fallback rounds reuse results from the same request.
+function researchReader(maxResults: number) {
+  const reads = new Map<string, Promise<NewsArticle[]>>();
+  return async (queries: string[]) => {
+    const articles: NewsArticle[] = [];
+    for (let i = 0; i < queries.length; i += 3) {
+      const batch = await Promise.all(queries.slice(i, i + 3).map(query => {
+        const key = query.trim().toLowerCase();
+        if (!reads.has(key)) reads.set(key, searchGoogleNews(query, { maxResults }));
+        return reads.get(key)!;
+      }));
+      articles.push(...batch.flat());
+    }
+    return articles;
+  };
+}
+
 export async function buildHistoricalEvidenceBundle(
   userQuery: string,
   categoryFilter?: string,
   stateFilter?: string,
 ): Promise<EvidenceBundle> {
   const baseQuery = userQuery.trim();
-  let normalizedEvent = normalizeHistoricalEventQuery(baseQuery);
+  const normalizedEvent = normalizeHistoricalEventQuery(baseQuery);
   const cacheKey = JSON.stringify({
     baseQuery: baseQuery.toLowerCase(),
     normalizedQuery: normalizedEvent.normalizedQuery.toLowerCase(),
@@ -1066,31 +1084,27 @@ export async function buildHistoricalEvidenceBundle(
     stateFilter: stateFilter || '',
   });
 
-  const cached = evidenceBundleCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.bundle;
-  }
+  return cache.getOrLoad('evidence', cacheKey, EVIDENCE_BUNDLE_CACHE_TTL_MS / 1000,
+    () => researchBundle(baseQuery, normalizedEvent, categoryFilter, stateFilter));
+}
 
+async function researchBundle(baseQuery: string, normalizedEvent: NormalizedHistoricalEvent,
+  categoryFilter?: string, stateFilter?: string): Promise<EvidenceBundle> {
+  const read = researchReader(6);
+  let correction: Promise<string | null> | undefined;
+  const normalize = () => correction ??= normalizeDisasterSearchQuery(baseQuery);
   let searchQueries = buildHistoricalResearchQueries(normalizedEvent, categoryFilter, stateFilter);
-
-  const allArticles: NewsArticle[] = [];
-  for (const q of searchQueries) {
-    const res = await searchGoogleNews(q, { isCurrentNews: false, maxResults: 6 });
-    allArticles.push(...res);
-  }
+  const allArticles = await read(searchQueries);
   let eventFilterQuery = normalizedEvent.normalizedQuery;
 
   if (allArticles.length < 2) {
-    const normalizedQuery = await normalizeDisasterSearchQuery(baseQuery);
+    const normalizedQuery = await normalize();
     if (normalizedQuery) {
       normalizedEvent = normalizeHistoricalEventQuery(normalizedQuery);
       eventFilterQuery = normalizedQuery;
       const expandedQueries = buildHistoricalResearchQueries(normalizedEvent, categoryFilter, stateFilter);
       searchQueries = Array.from(new Set([...searchQueries, ...expandedQueries]));
-      for (const q of expandedQueries) {
-        const res = await searchGoogleNews(q, { isCurrentNews: false, maxResults: 6 });
-        allArticles.push(...res);
-      }
+      allArticles.push(...await read(expandedQueries));
     }
   }
 
@@ -1104,16 +1118,12 @@ export async function buildHistoricalEvidenceBundle(
     .sort((a, b) => scoreIncidentEvidence(b) - scoreIncidentEvidence(a))
     .slice(0, 10);
   if (!sourcesList.length) {
-    const normalizedQuery = await normalizeDisasterSearchQuery(baseQuery);
+    const normalizedQuery = await normalize();
     if (normalizedQuery) {
       normalizedEvent = normalizeHistoricalEventQuery(normalizedQuery);
       eventFilterQuery = normalizedEvent.normalizedQuery;
-      const correctedArticles: NewsArticle[] = [];
       const correctedQueries = buildHistoricalResearchQueries(normalizedEvent, categoryFilter, stateFilter);
-      for (const q of correctedQueries) {
-        const res = await searchGoogleNews(q, { isCurrentNews: false, maxResults: 6 });
-        correctedArticles.push(...res);
-      }
+      const correctedArticles = await read(correctedQueries);
       searchQueries = Array.from(new Set([...searchQueries, ...correctedQueries]));
       sourcesList = filterSourcesForEvent(filterIncidentEvidenceArticles(correctedArticles), {
         eventName: normalizedEvent.normalizedQuery,
@@ -1312,11 +1322,6 @@ Produce a structured historical evidence synthesis in JSON format:
       : '',
   };
 
-  evidenceBundleCache.set(cacheKey, {
-    expiresAt: Date.now() + EVIDENCE_BUNDLE_CACHE_TTL_MS,
-    bundle,
-  });
-
   return bundle;
 }
 
@@ -1455,7 +1460,14 @@ async function buildArchiveEvidenceBundle(query: string, index: number, seed?: E
   } catch (error) {
     const message = (error as Error).message;
     if (/no live google news sources|insufficient relevant historical evidence/i.test(message)) {
-      return null;
+      // An era seed is a search hint, never evidence by itself. Retain only a
+      // matching, already sourced catalog dossier with its original provenance.
+      if (!seed) return null;
+      return HISTORICAL_DISASTERS_CATALOG.find(item =>
+        item.eventName.toLowerCase() === seed.eventName.toLowerCase() &&
+        item.eventDate?.slice(0, 10) === seed.approxDate.slice(0, 10) &&
+        item.disasterType === seed.disasterType && item.state === seed.state &&
+        item.sources.length > 0) ?? null;
     }
     console.warn('Archive evidence research failed:', message);
     return null;
@@ -1907,6 +1919,7 @@ export async function chatResearchAssistant(params: {
 }> {
   const { message, history, associatedBundle } = params;
   const englishMessage = message;
+  const read = researchReader(4);
 
   let evidenceSources: CitedSource[] = [];
   let contextText = '';
@@ -1926,10 +1939,7 @@ export async function chatResearchAssistant(params: {
       })
       .slice(0, 4);
     if (targetedQueries.length) {
-      const extraArticles: NewsArticle[] = [];
-      for (const q of targetedQueries) {
-        extraArticles.push(...await searchGoogleNews(q, { isCurrentNews: false, maxResults: 4 }));
-      }
+      const extraArticles = await read(targetedQueries);
       const extraSources = filterSourcesForEvent(filterIncidentEvidenceArticles(deduplicateNewsArticles(extraArticles)), {
         eventName: associatedEvent.normalizedQuery,
         disasterType: associatedBundle.disasterType,
@@ -1955,10 +1965,7 @@ export async function chatResearchAssistant(params: {
   } else {
     const normalizedEvent = normalizeHistoricalEventQuery(englishMessage);
     const chatQueries = buildHistoricalResearchQueries(normalizedEvent).slice(0, 8);
-    let articles: NewsArticle[] = [];
-    for (const q of chatQueries) {
-      articles.push(...await searchGoogleNews(q, { isCurrentNews: false, maxResults: 4 }));
-    }
+    let articles = await read(chatQueries);
     articles = filterSourcesForEvent(filterIncidentEvidenceArticles(deduplicateNewsArticles(articles)), {
       eventName: normalizedEvent.normalizedQuery,
       disasterType: normalizedEvent.disasterType,
@@ -1969,10 +1976,7 @@ export async function chatResearchAssistant(params: {
       const normalizedQuery = await normalizeDisasterSearchQuery(englishMessage);
       if (normalizedQuery) {
         const fallbackEvent = normalizeHistoricalEventQuery(normalizedQuery);
-        const fallbackArticles: NewsArticle[] = [];
-        for (const q of buildHistoricalResearchQueries(fallbackEvent).slice(0, 8)) {
-          fallbackArticles.push(...await searchGoogleNews(q, { isCurrentNews: false, maxResults: 4 }));
-        }
+        const fallbackArticles = await read(buildHistoricalResearchQueries(fallbackEvent).slice(0, 8));
         articles = filterSourcesForEvent(filterIncidentEvidenceArticles(deduplicateNewsArticles([...articles, ...fallbackArticles])), {
           eventName: fallbackEvent.normalizedQuery,
           disasterType: fallbackEvent.disasterType,

@@ -420,7 +420,8 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
       ? alerts.filter((a) => a.category === activeCategoryFilter)
       : alerts;
 
-    filteredAlerts.forEach((alert) => {
+    const fitPositions: [number, number][] = [];
+    filteredAlerts.forEach((alert, index) => {
       const isSelected = alert.id === selectedAlertId;
       const isExtreme = alert.severity === 'Extreme';
       const isSevere = alert.severity === 'Severe';
@@ -469,9 +470,10 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
       }
 
       // 3. Place Hazard Marker using centroid, geometry, or a stable regional fallback.
-      const markerPos = resolveAlertMapPoint(alert, filteredAlerts.indexOf(alert));
+      const markerPos = resolveAlertMapPoint(alert, index);
 
       if (markerPos) {
+        fitPositions.push(markerPos);
         const ringClass = isSelected
           ? 'ring-4 ring-indigo-300 ring-offset-2'
           : 'ring-2 ring-slate-200';
@@ -521,10 +523,6 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
       });
       L.marker(userCoordinates, { icon: userIcon, zIndexOffset: 1000 }).addTo(layerGroup);
     }
-
-    const fitPositions = filteredAlerts
-      .map((alert, index) => resolveAlertMapPoint(alert, index))
-      .filter(Boolean) as [number, number][];
 
     if (userCoordinates) {
       fitPositions.push(userCoordinates);

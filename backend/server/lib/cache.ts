@@ -4,6 +4,7 @@ interface CacheEntry<T> {
 }
 
 class CacheService {
+  private pending = new Map<string, Map<string, Promise<unknown>>>();
   private stores = new Map<string, Map<string, CacheEntry<any>>>();
 
   private getStore(name: string): Map<string, CacheEntry<any>> {
@@ -21,31 +22,59 @@ class CacheService {
       s.delete(key);
       return undefined;
     }
+    s.delete(key);
+    s.set(key, entry);
     return entry.value as T;
   }
 
   set<T>(store: string, key: string, value: T, ttlSeconds: number): void {
     const s = this.getStore(store);
+    // Limit memory even for one-off searches whose expired keys are never read again.
+    s.delete(key);
+    const capacity = store === 'past' ? 5 : 256;
+    if (s.size >= capacity) s.delete(s.keys().next().value!);
     s.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
   }
 
+  async getOrLoad<T>(store: string, key: string, ttlSeconds: number, load: () => Promise<T>,
+    shouldCache: (value: T) => boolean = () => true): Promise<T> {
+    const hit = this.get<T>(store, key);
+    if (hit !== undefined) return hit;
+    if (!this.pending.has(store)) this.pending.set(store, new Map());
+    const pending = this.pending.get(store)!;
+    const existing = pending.get(key);
+    if (existing) return existing as Promise<T>;
+
+    const request = Promise.resolve().then(load);
+    pending.set(key, request);
+    try {
+      const value = await request;
+      // A write may have invalidated this key while the old read was running.
+      if (pending.get(key) === request && shouldCache(value)) this.set(store, key, value, ttlSeconds);
+      return value;
+    } finally {
+      if (pending.get(key) === request) pending.delete(key);
+    }
+  }
+
   invalidate(store: string, key?: string): void {
-    if (key) {
+    if (key !== undefined) {
+      this.pending.get(store)?.delete(key);
       this.getStore(store).delete(key);
     } else {
-      this.stores.delete(store);
+      this.clear(store);
     }
   }
 
   invalidatePattern(store: string, pattern: string): void {
-    const s = this.getStore(store);
     const regex = new RegExp(pattern);
-    for (const k of s.keys()) {
-      if (regex.test(k)) s.delete(k);
+    for (const keys of [this.getStore(store), this.pending.get(store)]) {
+      if (keys) for (const k of keys.keys()) if (regex.test(k)) keys.delete(k);
     }
   }
 
   clear(store: string): void {
+    this.pending.get(store)?.clear();
     this.stores.delete(store);
   }
 

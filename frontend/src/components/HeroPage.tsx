@@ -6,8 +6,6 @@ interface HeroPageProps {
 }
 
 export const HeroPage: React.FC<HeroPageProps> = ({ onExplore }) => {
-  // Backend warm-up moved to App.tsx: one /api/health ping fires on app mount
-  // (covers every route), so the Render instance wakes before real data calls.
 
   return (
     <div className="w-full min-h-[calc(100vh-64px)] md:h-[calc(100vh-64px)] md:min-h-0 md:max-h-[calc(100vh-64px)] bg-[#ECF8F8] text-[#0F1B29] flex flex-col justify-center font-sans px-4 sm:px-6 lg:px-8 py-2 select-none overflow-hidden">

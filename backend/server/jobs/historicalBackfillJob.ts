@@ -1,11 +1,12 @@
+import { cache } from '../lib/cache';
 import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
 import { runPastDiscoveryJob } from './pastDiscoveryJob';
 import { startJobRun, finishJobRun, type JobResult } from './jobRunner';
-import { HISTORICAL_DISASTERS_CATALOG } from '../data/historicalDisasters';
+import { catalogEntries } from './catalog';
 import { resolveSource } from '../lib/sourceRegistry';
 import { contentHash } from '../lib/contentHash';
 import { upsertSearchDocument, embedAndStoreSearchDocument } from '../lib/searchRetrieval';
-import { findFuzzyDuplicate } from '../lib/researchOrchestrator';
+import { findFuzzyDuplicate, titleCaseEventName } from '../lib/researchOrchestrator';
 
 const jobLocks = new Set<string>();
 
@@ -17,21 +18,6 @@ function acquireLock(key: string): boolean {
 
 function releaseLock(key: string): void {
   jobLocks.delete(key);
-}
-
-function slug(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 80);
-}
-
-/** Every stored event name is Title Case — "2020 cyclone amphan" is not acceptable. */
-function titleCaseEventName(value: string): string {
-  const minor = new Set(['of', 'the', 'in', 'and', 'at', 'on', 'a', 'an', 'to', 'for', 'over', 'near', 'by', 'with']);
-  return value
-    .toLowerCase()
-    .split(/\s+/)
-    .map((word, index) => (index > 0 && minor.has(word) ? word : word.charAt(0).toUpperCase() + word.slice(1)))
-    .join(' ')
-    .trim();
 }
 
 async function seedHistoricalCatalog(): Promise<JobResult> {
@@ -46,20 +32,10 @@ async function seedHistoricalCatalog(): Promise<JobResult> {
 
   const source = await resolveSource('historical-catalog');
 
-  for (const item of HISTORICAL_DISASTERS_CATALOG) {
+  for (const { item, eventKey, year, present } of await catalogEntries()) {
     result.recordsProcessed++;
     try {
-      const year = item.eventDate ? new Date(item.eventDate).getUTCFullYear() : item.year;
-      const eventKey = `${slug(item.disasterType)}-${slug(item.state || item.location || 'india')}-${year}-${slug(item.eventName)}`;
-
-      // CREATION-ONLY: an event already in the database is never rewritten by
-      // the scheduled backfill. Existing records only evolve when a user's
-      // deep research genuinely extends them (researchOrchestrator enrich).
-      const existing = await supabaseRest<Array<{ id: string }>>(
-        `canonical_events?event_key=eq.${encodeURIComponent(eventKey)}&select=id&limit=1`,
-        { method: 'GET' },
-      ).catch(() => []);
-      if (existing.length > 0) {
+      if (present) {
         result.recordsUpdated++; // counted as "already present, skipped"
         continue;
       }
@@ -80,7 +56,7 @@ async function seedHistoricalCatalog(): Promise<JobResult> {
 
       const upserted = await supabaseRest<Array<{ id: string }>>('canonical_events?on_conflict=event_key', {
         method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
         body: JSON.stringify({
           event_key: eventKey,
           title: titleCaseEventName(item.eventName),
@@ -106,13 +82,17 @@ async function seedHistoricalCatalog(): Promise<JobResult> {
         }),
       });
 
-      let eventId = upserted?.[0]?.id;
+      const eventId = upserted?.[0]?.id;
       if (!eventId) {
         const existing = await supabaseRest<Array<{ id: string }>>(
           `canonical_events?event_key=eq.${encodeURIComponent(eventKey)}&select=id&limit=1`,
           { method: 'GET' },
         ).catch(() => []);
-        eventId = existing[0]?.id;
+        // Another writer may have created this event after the catalog read.
+        if (existing[0]?.id) {
+          result.recordsUpdated++;
+          continue;
+        }
       }
 
       if (!eventId) {
@@ -252,6 +232,9 @@ async function seedHistoricalCatalog(): Promise<JobResult> {
 
   if (result.recordsRejected > 0 && result.recordsCreated + result.recordsUpdated === 0) result.status = 'FAILED';
   else if (result.recordsRejected > 0) result.status = 'PARTIAL';
+  if (result.recordsCreated) {
+    cache.invalidate('past');
+  }
   return result;
 }
 

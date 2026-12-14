@@ -45,11 +45,19 @@ async function dispatch(): Promise<JobResult> {
     if (active.databaseReachable === false) throw new Error('Notification database unavailable');
     const events = active.items.filter(e => !e.stale && !e.id.startsWith('sachet-') && (!e.startedAt || Date.parse(e.startedAt) <= Date.now()));
     result.recordsProcessed = events.length;
-    const [subscriptions, profiles, phoneRows] = await Promise.all([
-      readPages<{user_id: string; nearby_radius_km: number; severity_threshold: string; push_enabled: boolean; email_enabled: boolean; sms_enabled: boolean}>(
-        'subscriptions?select=user_id,nearby_radius_km,severity_threshold,push_enabled,email_enabled,sms_enabled&order=user_id.asc'),
-      readPages<{id: string; email: string}>('profiles?select=id,email&order=id.asc'),
-      readPages<{user_id: string; phone_number: string}>('phone_numbers?verified=eq.true&select=user_id,phone_number&order=id.asc'),
+    if (!events.length) return result;
+    const emailReady = isEmailConfigured();
+    const smsReady = isSmsConfigured();
+    const maxSeverity = events.reduce((highest, event) => Math.max(highest, severityValue(event.severity)), 0);
+    const rows = await readPages<{ user_id: string; nearby_radius_km: number; severity_threshold: string; push_enabled: boolean; email_enabled: boolean; sms_enabled: boolean }>(
+      'subscriptions?select=user_id,nearby_radius_km,severity_threshold,push_enabled,email_enabled,sms_enabled&order=user_id.asc');
+    const subscriptions = rows.filter(sub => maxSeverity >= severityValue(sub.severity_threshold) &&
+      (sub.push_enabled !== false || (emailReady && sub.email_enabled) || (smsReady && sub.sms_enabled)));
+    const [profiles, phoneRows] = await Promise.all([
+      emailReady && subscriptions.some(sub => sub.email_enabled)
+        ? readPages<{id: string; email: string}>('profiles?select=id,email&order=id.asc') : [],
+      smsReady && subscriptions.some(sub => sub.sms_enabled)
+        ? readPages<{user_id: string; phone_number: string}>('phone_numbers?verified=eq.true&select=user_id,phone_number&order=id.asc') : [],
     ]);
     const profileMap = new Map(profiles.map(p => [p.id, p]));
     const phoneMap = new Map(phoneRows.map(row => [row.user_id, row.phone_number]));
@@ -87,7 +95,7 @@ async function dispatch(): Promise<JobResult> {
 
           // ---- EMAIL ----
           if (event.presentUntil && Date.parse(event.presentUntil) <= Date.now()) continue;
-          if (sub.email_enabled && isEmailConfigured()) {
+          if (sub.email_enabled && emailReady) {
             const email = profileMap.get(sub.user_id)?.email || '';
             if (email) {
               const emailKey = `${sub.user_id}:${event.id}:EMAIL:${version}`;
@@ -128,7 +136,7 @@ async function dispatch(): Promise<JobResult> {
 
           // ---- SMS ----
           if (event.presentUntil && Date.parse(event.presentUntil) <= Date.now()) continue;
-          if (sub.sms_enabled && isSmsConfigured()) {
+          if (sub.sms_enabled && smsReady) {
             const phone = phoneMap.get(sub.user_id);
             if (phone) {
               const smsKey = `${sub.user_id}:${event.id}:SMS:${version}`;
