@@ -1,4 +1,6 @@
-import { isSupabaseConfigured, supabaseRest } from '../db/supabase';
+import { officialEvent } from '../ingestion/sachetEvents';
+import { getSachetAlerts } from '../sachet';
+import { isSupabaseConfigured, supabaseRest, readPages } from '../db/supabase';
 import type { CanonicalEventDto, CanonicalEventListResponse, EventCitationDto } from '../types/canonicalEvent';
 import { validateEventGeo } from '../lib/geoValidation';
 import { INDIAN_STATE_CENTROIDS } from '../lib/geocoding';
@@ -6,6 +8,7 @@ import { INDIAN_STATE_CENTROIDS } from '../lib/geocoding';
 type CanonicalEventRow = {
   id: string;
   event_key: string;
+  sachet_payload?: CanonicalEventDto['official'];
   title: string;
   event_type: string;
   status: string;
@@ -63,12 +66,14 @@ function rowToDto(row: CanonicalEventRow): CanonicalEventDto {
     locationName: row.location_name,
     title: row.title,
   });
-  const latitude = geo.point?.[0];
-  const longitude = geo.point?.[1];
+  const official = row.verification_method === 'SACHET_CAP';
+  const latitude = official ? rawLatitude : geo.point?.[0];
+  const longitude = official ? rawLongitude : geo.point?.[1];
 
   return {
     id: row.id,
     eventKey: row.event_key,
+    official: row.sachet_payload || undefined,
     title: row.title,
     eventType: row.event_type,
     status: row.status as CanonicalEventDto['status'],
@@ -96,7 +101,7 @@ function rowToDto(row: CanonicalEventRow): CanonicalEventDto {
     verificationScore: Number(row.verification_score || 0),
     verificationMethod: row.verification_method || 'SOURCE_WEIGHTED',
     verificationReason: row.verification_reason || 'Stored canonical event with source provenance.',
-    locationConfidence: Number(row.location_confidence || 0),
+    locationConfidence: rawLatitude == null || rawLongitude == null ? 0 : Number(row.location_confidence || 0),
     sourceCount: Number(row.source_count || row.citations?.length || 0),
     citations: row.citations || [],
     createdAt: row.created_at,
@@ -106,6 +111,7 @@ function rowToDto(row: CanonicalEventRow): CanonicalEventDto {
 
 function toDtoList(rows: CanonicalEventRow[]): CanonicalEventDto[] {
   return rows.map(rowToDto).filter((event) => {
+    if (event.verificationMethod === 'SACHET_CAP') return true;
     const materialText = `${event.title} ${event.description} ${event.instruction || ''}`;
     const letters = [...materialText].filter((char) => /\p{L}/u.test(char));
     if (letters.length < 12) return true;
@@ -126,21 +132,64 @@ function toDtoList(rows: CanonicalEventRow[]): CanonicalEventDto[] {
 
 const VIEW_SELECT = 'id,event_key,title,event_type,status,severity,urgency,certainty,description,instruction,location_name,city,district,state,country,latitude,longitude,started_at,last_observed_at,last_verified_at,present_until,ended_at,verification_status,verification_score,verification_method,verification_reason,location_confidence,source_count,citations,created_at,updated_at';
 
-export async function listActiveCanonicalEvents(limit = 200): Promise<CanonicalEventListResponse> {
-  if (!isSupabaseConfigured()) {
-    return { items: [], count: 0, retrievedAt: new Date().toISOString(), cacheStatus: 'SEED_FALLBACK' };
-  }
+export async function listActiveCanonicalEvents(): Promise<CanonicalEventListResponse> {
+  // Show official bulletins immediately during cold starts and DB outages.
+  // Only scheduled ingestion writes to Supabase. Retain canonical UUIDs for details.
+  const [database, live, news] = await Promise.allSettled([
+    readPages<CanonicalEventRow>(
+      `present_event_details?select=${VIEW_SELECT},sachet_payload&${publicVerificationFilter()}&order=last_observed_at.desc.nullslast,id.asc`,
+    ),
+    process.env.SOURCE_SACHET_ENABLED === 'false' ? undefined : getSachetAlerts(),
+    process.env.SOURCE_GOOGLE_NEWS_ENABLED === 'false' ? undefined :
+      supabaseRest<{health_status:string;last_success_at:string}[]>(
+        'source_definitions?source_key=in.(google-news-rss,national-news,regional-news)&select=health_status,last_success_at'),
 
-  // Fail-soft: an unreachable or not-yet-migrated database yields an empty
-  // public listing (the API layer decides whether to report degraded health).
-  const rows = await supabaseRest<CanonicalEventRow[]>(
-    `active_canonical_events?select=${VIEW_SELECT}&${publicVerificationFilter()}&order=last_observed_at.desc.nullslast&limit=${limit}`,
-  ).catch((error: Error) => {
-    console.warn('[canonicalEvents] active listing failed:', error.message);
-    return [] as CanonicalEventRow[];
-  });
-  const items = toDtoList(rows);
-  return { items, count: items.length, retrievedAt: new Date().toISOString(), cacheStatus: 'SUPABASE' };
+  ]);
+  if (database.status === 'rejected') console.warn('[Present] database unavailable:', database.reason.message);
+  if (live.status === 'rejected') console.warn('[Present] SACHET unavailable:', live.reason.message);
+  const feed = live.status === 'fulfilled' ? live.value : undefined;
+  if (!feed && database.status === 'rejected') throw database.reason;
+  const notices: string[] = [];
+  if (database.status === 'rejected') notices.push('Database unavailable. Showing available SACHET bulletins only.');
+  if (live.status === 'rejected' || feed?.cacheStatus === 'FALLBACK_SNAPSHOT') notices.push('SACHET is unavailable. Stored warnings may be stale.');
+  if (feed && !feed.complete) notices.push('SACHET coverage may be incomplete.');
+  if (database.status === 'fulfilled' && (news.status === 'rejected' || (news.value &&
+      (news.value.length < 3 || news.value.some(r => r.health_status !== 'UP' || !r.last_success_at ||
+        Date.parse(r.last_success_at) < Date.now() - 30 * 60000))))) {
+    notices.push('Some Google News updates are delayed or unavailable.');
+  }
+  const stored = database.status === 'fulfilled' ? toDtoList(database.value) : [];
+  const byKey = new Map(stored.map(e => [e.eventKey, e]));
+  if (feed) {
+    const official = feed.alerts.map(a => officialEvent(a, feed.lastUpdated));
+    const current = new Set(official.map(e => e.eventKey));
+    if (feed.complete && feed.cacheStatus !== 'FALLBACK_SNAPSHOT') {
+      for (const e of stored) {
+        if (e.verificationMethod === 'SACHET_CAP' && !current.has(e.eventKey)) byKey.delete(e.eventKey);
+      }
+    }
+    for (const id of feed.cancelled) byKey.delete('sachet-' + id);
+    let missing = 0;
+    for (const e of official) {
+      const saved = byKey.get(e.eventKey);
+      if (saved && (feed.cacheStatus === 'FALLBACK_SNAPSHOT' ||
+          (saved.official?.indexVersion && saved.official.indexVersion === e.official?.indexVersion))) continue;
+      if (saved) e.id = saved.id;
+      else missing++;
+      byKey.set(e.eventKey, e);
+    }
+    if (missing && database.status === 'fulfilled') notices.push('New official alerts are awaiting database sync.');
+  }
+  const items = [...byKey.values()];
+  for (const e of items) {
+    if (e.verificationMethod === 'SACHET_CAP' &&
+      (!feed || feed.cacheStatus === 'FALLBACK_SNAPSHOT' || (!feed.complete && !feed.alerts.some(a => 'sachet-' + a.identifier === e.eventKey)))) e.stale = true;
+  }
+  console.info(JSON.stringify({stage: 'present', stored: stored.length, visible: items.length,
+    official: items.filter(e => e.verificationMethod === 'SACHET_CAP').length, degraded: !!notices.length}));
+  return { items, notices, count: items.length, databaseReachable: database.status === 'fulfilled', retrievedAt: feed?.lastUpdated || new Date().toISOString(),
+    cacheStatus: database.status === 'rejected' || live.status === 'rejected' || feed?.cacheStatus === 'FALLBACK_SNAPSHOT'
+      ? 'SEED_FALLBACK' : 'SUPABASE' };
 }
 
 export async function listArchivedCanonicalEvents(limit = 200): Promise<CanonicalEventListResponse> {

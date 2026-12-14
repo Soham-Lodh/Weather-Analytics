@@ -15,6 +15,7 @@ export type VerificationStatus =
 export interface EvidenceSignal {
   source: Pick<SourceDefinitionRow, 'source_type' | 'trust_weight'> | null;
   /** Semantically distinct observation (already deduplicated). */
+  publisher?: string;
   observationId?: string;
   publishedAt?: string | null;
 }
@@ -45,14 +46,14 @@ export function verificationFromSignals(signals: EvidenceSignal[]): {
   if (signals.length === 0) return { score: 0, status: 'PENDING', distinctSources: 0 };
 
   const official = signals.some((s) => s.source?.source_type === 'OFFICIAL');
-  const distinctTrusts = new Set<string>();
+  const identities = new Set<string>();
   let trustSum = 0;
   for (const signal of signals) {
-    const key = signal.source ? `${signal.source.source_type}:${signal.source.trust_weight}` : 'unknown';
-    distinctTrusts.add(key);
+    const key = signal.source?.source_type === 'NEWS' ? 'news:' + (signal.publisher?.toLowerCase().trim() || 'unknown') : signal.source ? `${signal.source.source_type}:${signal.source.trust_weight}` : 'unknown';
+    identities.add(key);
     trustSum += signal.source?.trust_weight ?? 0.3;
   }
-  const distinctSources = distinctTrusts.size;
+  const distinctSources = identities.size;
 
   let score = 0.1; // baseline: evidence exists
   if (official) score += 0.4;
@@ -72,7 +73,7 @@ export function verificationFromSignals(signals: EvidenceSignal[]): {
   if (official && distinctSources >= 2) status = 'OFFICIAL_VERIFIED';
   else if (official) status = 'OFFICIAL_VERIFIED';
   else if (distinctSources >= 2 && score >= 0.5) status = 'CROSS_SOURCE_VERIFIED';
-  else if (score >= 0.3) status = 'PROVISIONALLY_VERIFIED';
+  else if (distinctSources >= 2 && score >= 0.3) status = 'PROVISIONALLY_VERIFIED';
   else status = 'PENDING';
 
   return { score, status, distinctSources };
@@ -113,11 +114,8 @@ export function citizenReportVerification(input: {
 
   score = Math.min(1, Math.round(score * 100) / 100);
 
-  if (input.duplicateReportCount >= 5 && input.nearbyVerifiedEventCount === 0) {
-    return { score, status: 'DUPLICATE', reason: `High-frequency duplicate cluster. ${reasons.join(' ')}` };
+  if (input.nearbyVerifiedEventCount > 0 && input.coords) {
+    return { score, status: 'VERIFIED', reason: reasons.join(' ') };
   }
-  if (score >= 0.55) return { score, status: 'VERIFIED', reason: reasons.join(' ') };
-  if (score >= 0.35) return { score, status: 'VERIFYING', reason: reasons.join(' ') };
-  return { score, status: 'PENDING', reason: `Awaiting further corroboration. ${reasons.join(' ')}` };
+  return { score, status: 'VERIFYING', reason: 'Waiting for matching local coverage, a verified event of the same type, or independent community reports.' };
 }
-

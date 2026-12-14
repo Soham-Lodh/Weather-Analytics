@@ -1,3 +1,4 @@
+import type { SachetAlert } from './disaster';
 export type CanonicalEventStatus =
   | 'DEVELOPING'
   | 'ACTIVE'
@@ -46,6 +47,8 @@ export interface CanonicalEventDto {
   latitude?: number;
   longitude?: number;
   geometry?: unknown;
+  official?: SachetAlert;
+  stale?: boolean;
   startedAt?: string;
   lastObservedAt?: string;
   lastVerifiedAt?: string;
@@ -63,6 +66,8 @@ export interface CanonicalEventDto {
 }
 
 export interface CanonicalEventListResponse {
+  notices?: string[];
+  databaseReachable?: boolean;
   items: CanonicalEventDto[];
   count: number;
   retrievedAt: string;

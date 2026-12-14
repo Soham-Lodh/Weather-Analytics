@@ -240,6 +240,8 @@ function deriveFallbackAlertPoint(alert: SachetAlert): [number, number] | null {
 }
 
 export function resolveAlertMapPoint(alert: SachetAlert, index = 0): [number, number] | null {
+  // Never offset an official point or infer one from an unrelated headline.
+  if (alert.feedOrigin === 'NDMA_SACHET_LIVE' || alert.approximate) return alert.centroid || null;
   const candidates = [
     alert.centroid,
     alert.polygon && alert.polygon.coordinates.length > 0 ? alert.polygon.coordinates[0] : null,
@@ -331,6 +333,10 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
   const activeFilterRef = useRef<string | null>(null);
   const [mapError, setMapError] = useState<boolean>(false);
   const [activeCategoryFilter, setActiveCategoryFilter] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeCategoryFilter && !alerts.some(a => a.category === activeCategoryFilter)) setActiveCategoryFilter(null);
+  }, [alerts, activeCategoryFilter]);
 
   // Active categories present in alerts
   const activeCategories = Array.from(new Set(alerts.map((a) => a.category)));
@@ -424,8 +430,8 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
       const fillColor = isSelected ? '#e0e7ff' : '#EEF0F2';
 
       // 1. Draw Vector Polygon if present
-      if (alert.polygon && alert.polygon.coordinates && alert.polygon.coordinates.length >= 3) {
-        const latLngs: L.LatLngExpression[] = alert.polygon.coordinates.map((c) => [c[0], c[1]]);
+      for (const area of alert.polygons ?? (alert.polygon ? [alert.polygon] : [])) {
+        const latLngs: L.LatLngExpression[] = area.coordinates.map((c) => [c[0], c[1]]);
 
         const polygon = L.polygon(latLngs, {
           color: strokeColor,
@@ -442,18 +448,17 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
           onSelectAlertRef.current(alert);
         });
 
-        polygon.bindTooltip(
-          `<strong>${alert.event}</strong><br/>${alert.areaDesc}<br/><span style="color:#e11d48;font-weight:bold;">${alert.severity}</span>`,
-          { sticky: true, className: 'leaflet-disaster-tooltip' }
-        );
+        const label = document.createElement('span');
+        label.textContent = `${alert.event} · ${alert.areaDesc} · ${alert.severity}`;
+        polygon.bindTooltip(label, { sticky: true, className: 'leaflet-disaster-tooltip' });
 
         polygon.addTo(layerGroup);
       }
 
       // 2. Draw Circle if present
-      if (alert.circle && alert.circle.center) {
-        const circle = L.circle([alert.circle.center[0], alert.circle.center[1]], {
-          radius: (alert.circle.radiusKm || 30) * 1000,
+      for (const zone of alert.circles ?? (alert.circle ? [alert.circle] : [])) {
+        const circle = L.circle(zone.center, {
+          radius: zone.radiusKm * 1000,
           color: strokeColor,
           weight: isSelected ? 3 : 2,
           fillColor: fillColor,
@@ -477,7 +482,7 @@ export const IndiaLiveMap: React.FC<IndiaLiveMapProps> = ({
               ${getCategoryIconSvg(alert.category, alert.severity)}
             </div>
             <div class="mt-1.5 px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-tight whitespace-nowrap shadow-sm" style="background-color: ${fillColor}; border: 1.5px solid ${strokeColor}; color: ${strokeColor};">
-              ${hazardLabel(alert.category)}
+              ${Date.parse(alert.effective) > Date.now() ? 'Upcoming · ' : alert.approximate ? 'Approx. · ' : ''}${hazardLabel(alert.category)}
             </div>
           </div>
         `;

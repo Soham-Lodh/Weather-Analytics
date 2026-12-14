@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -97,13 +98,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const generation = useRef(0);
   const refreshUser = useCallback(async () => {
+    const request = ++generation.current;
     if (!isSupabaseConfigured) {
       setUser(null);
       setLoading(false);
       return;
     }
-    const next = await getCurrentUser();
+    const next = await getCurrentUser().catch(() => null);
+    if (generation.current !== request) return;
     setUser(next);
     setLoading(false);
   }, []);
@@ -130,14 +134,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data: sub } = supabase.auth.onAuthStateChange((event: string, session: Session | null) => {
       if (!mounted) return;
       if (event === 'SIGNED_OUT' || !session) {
+        generation.current++;
         setUser(null);
         setLoading(false);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        refreshUser();
+        setUser(current => current?.id === session.user.id ? current : null);
+        void refreshUser();
       }
     });
 
     const onInvalid = () => {
+      generation.current++;
       setUser(null);
     };
     window.addEventListener('aapda-auth-invalid', onInvalid);
@@ -255,8 +262,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
-    await supabase.auth.signOut();
+    generation.current++;
     setUser(null);
+    await supabase.auth.signOut();
   }, []);
 
   const value = useMemo<AuthContextValue>(

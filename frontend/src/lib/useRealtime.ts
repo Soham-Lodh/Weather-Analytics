@@ -62,7 +62,7 @@ export function useRealtime(options: UseRealtimeOptions = {}): RealtimeEventPayl
 
     // 1. Verified-event broadcasts (public topic emitted by the DB trigger).
     const eventsChannel = supabase
-      .channel('aapda-events')
+      .channel('events')
       .on('broadcast', { event: 'event_changed' }, (message) => {
         const payload = message.payload as RealtimeEventPayload;
         if (!payload?.event_id) return;

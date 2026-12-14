@@ -1,5 +1,5 @@
 import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
-import { startJobRun, finishJobRun, type JobResult } from './jobRunner';
+import { runPresentJob, safeJobError, type JobResult } from './jobRunner';
 
 /**
  * Lifecycle decisions use evidence and timestamps, not arbitrary timers alone:
@@ -20,11 +20,14 @@ async function persistTransition(eventId: string, from: string, to: string, reas
       description: `Lifecycle: ${from} -> ${to}. ${reason}`,
       observed_at: new Date().toISOString(),
     }),
-  }).catch((err: unknown) => console.warn('event_updates persist failed:', (err as Error).message));
+  }).catch((err: unknown) => console.warn('event_updates persist failed:', safeJobError(err)));
 }
 
-export async function runLifecycleJob(): Promise<JobResult> {
-  const runId = await startJobRun('lifecycle');
+export function runLifecycleJob(): Promise<JobResult> {
+  return runPresentJob('lifecycle', execute);
+}
+
+async function execute(): Promise<JobResult> {
   const result: JobResult = {
     jobType: 'lifecycle',
     status: 'COMPLETED',
@@ -37,7 +40,6 @@ export async function runLifecycleJob(): Promise<JobResult> {
   if (!isSupabaseConfigured()) {
     result.status = 'FAILED';
     result.errorMessage = 'Supabase is not configured';
-    if (runId) await finishJobRun(runId, result);
     return result;
   }
 
@@ -45,6 +47,15 @@ export async function runLifecycleJob(): Promise<JobResult> {
   const nowIso = new Date(now).toISOString();
 
   try {
+    // Long-lived warnings remain valid until the official expiry. Retire
+    // expired warnings directly so they cannot crowd out other lifecycle work.
+    const expired = await supabaseRest<Array<{ id: string }>>(
+      `canonical_events?verification_method=eq.SACHET_CAP&status=in.(ACTIVE,UPDATING,DEVELOPING,ENDING)&present_until=lte.${nowIso}&select=id`,
+      { method: 'PATCH', body: JSON.stringify({ status: 'ENDED', ended_at: nowIso }) },
+    );
+    result.recordsProcessed += expired.length;
+    result.recordsUpdated += expired.length;
+
     // ---- DEVELOPING -> ACTIVE (verified evidence exists) ----
     const developing = await supabaseRest<Array<{ id: string; verification_status: string; last_observed_at: string | null }>>(
       'canonical_events?status=eq.DEVELOPING&select=id,verification_status,last_observed_at&limit=200',
@@ -71,7 +82,7 @@ export async function runLifecycleJob(): Promise<JobResult> {
 
     // ---- ACTIVE -> ENDING (stale or past present_until) ----
     const active = await supabaseRest<Array<{ id: string; last_observed_at: string | null; present_until: string | null; verification_status: string }>>(
-      'canonical_events?status=eq.ACTIVE&select=id,last_observed_at,present_until,verification_status&limit=200',
+      'canonical_events?status=eq.ACTIVE&or=(verification_method.is.null,verification_method.neq.SACHET_CAP)&select=id,last_observed_at,present_until,verification_status&limit=200',
       { method: 'GET' },
     ).catch(() => []);
 
@@ -141,9 +152,8 @@ export async function runLifecycleJob(): Promise<JobResult> {
     }
   } catch (err) {
     result.status = 'FAILED';
-    result.errorMessage = (err as Error).message;
+    result.errorMessage = safeJobError(err);
   }
 
-  if (runId) await finishJobRun(runId, result);
   return result;
 }

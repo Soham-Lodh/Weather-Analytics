@@ -128,8 +128,8 @@ export const UserLocationMap: React.FC<UserLocationMapProps> = ({
       const isNearby = nearbyAlerts.some((item) => item.id === alert.id);
       const strokeColor = isSelected ? '#4f46e5' : isNearby ? '#e11d48' : '#f59e0b';
 
-      if (alert.polygon && alert.polygon.coordinates && alert.polygon.coordinates.length >= 3) {
-        const polygon = L.polygon(alert.polygon.coordinates, {
+      for (const area of alert.polygons ?? (alert.polygon ? [alert.polygon] : [])) {
+        const polygon = L.polygon(area.coordinates, {
           color: strokeColor,
           weight: 3,
           fillColor: '#f43f5e',
@@ -140,9 +140,9 @@ export const UserLocationMap: React.FC<UserLocationMapProps> = ({
         polygon.addTo(layerGroup);
       }
 
-      if (alert.circle && alert.circle.center) {
-        L.circle(alert.circle.center, {
-          radius: (alert.circle.radiusKm || 25) * 1000,
+      for (const zone of alert.circles ?? (alert.circle ? [alert.circle] : [])) {
+        L.circle(zone.center, {
+          radius: zone.radiusKm * 1000,
           color: strokeColor,
           fillColor: '#f43f5e',
           fillOpacity: 0.2,

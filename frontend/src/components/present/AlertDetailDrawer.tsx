@@ -40,9 +40,10 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
   const [activeTab, setActiveTab] = useState<'info' | 'measures' | 'helplines'>('info');
   const t = UI_TEXT;
 
+  const isOfficial = alert?.feedOrigin === 'NDMA_SACHET_LIVE';
   const handleCopyInstruction = async () => {
     if (!alert) return;
-    const text = `OFFICIAL DISASTER ADVISORY\nEvent: ${alert.event}\nArea: ${alert.areaDesc}\nSeverity: ${alert.severity}\n\nOFFICIAL INSTRUCTIONS:\n${alert.instruction}\n\nEmergency Helpline: ${alert.helpline || '1070 / 1077 / 112'}\nPortal: ${alert.webUrl || ''}`;
+    const text = `${isOfficial ? 'SACHET ADVISORY' : 'INCIDENT REPORT'}\nEvent: ${alert.event}\nArea: ${alert.areaDesc}\nSeverity: ${alert.severity}\n\nINFORMATION:\n${alert.instruction}\n\nEmergency Helpline: ${alert.helpline || '1070 / 1077 / 112'}\nPortal: ${alert.webUrl || ''}`;
     try {
       await navigator.clipboard.writeText(text);
       setHasCopiedInstruction(true);
@@ -72,7 +73,7 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
         true
     )
     : null;
-  const portalUrl = alert.officialPortalUrl || alert.webUrl || null;
+  const portalUrl = alert.webUrl || alert.officialPortalUrl || null;
 
   // Tabs with no substantive content are hidden entirely instead of rendering
   // empty/crashing states. guidance is null whenever the alert has no usable
@@ -89,7 +90,7 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
   const presentationEntries = useMemo(() => [
     { id: 'event', text: alert.event }, { id: 'headline', text: alert.headline },
     { id: 'description', text: alert.description }, { id: 'instruction', text: alert.instruction },
-    { id: 'area', text: alert.areaDesc }, { id: 'guidance.recommendation', text: guidance ? `Recommendation: Move at least ${guidance.safeDistanceKm} km towards ${guidance.recommendedDirection} to reach safe designated relief shelters and high elevation.` : '' },
+    { id: 'area', text: alert.areaDesc }, { id: 'guidance.recommendation', text: guidance ? alert.instruction : '' },
     ...(guidance?.actionableMeasures || []).map((text, index) => ({ id: `measure.${index}`, text })),
     ...(guidance?.dos || []).map((text, index) => ({ id: `dos.${index}`, text })),
     ...(guidance?.donts || []).map((text, index) => ({ id: `donts.${index}`, text })),
@@ -183,7 +184,7 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-indigo-900 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                  <span>{uiText('alerts.liveAdvisory')}</span>
+                  <span>{alert.stale ? 'Cached bulletin' : Date.parse(alert.effective) > Date.now() ? 'Upcoming advisory' : isOfficial ? 'SACHET advisory' : 'Verified incident'}</span>
                 </span>
               </div>
 
@@ -198,7 +199,9 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
             {/* Headline & Overview */}
             <div className="space-y-1.5">
               <h4 className="font-bold text-sm sm:text-base text-slate-900">{sourceText('headline', alert.headline)}</h4>
-              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">{sourceText('description', alert.description)}</p>
+              <p className="text-xs font-medium break-words">{alert.areaDesc}</p>
+              {isOfficial && alert.instruction && <p className="text-sm leading-relaxed whitespace-pre-line break-words">{alert.instruction}</p>}
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed whitespace-pre-line break-words">{sourceText('description', alert.description)}</p>
             </div>
 
             {/* Official CAP Metadata Grid */}
@@ -248,7 +251,7 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
                     <span>{uiText('alerts.evacuationProtocol')}</span>
                   </div>
                   <p className="text-xs text-slate-800 leading-relaxed font-medium">
-                    {sourceText('guidance.recommendation', `Recommendation: Move at least ${guidance.safeDistanceKm} km towards ${guidance.recommendedDirection} to reach safe designated relief shelters and high elevation.`)}
+                    {sourceText('guidance.recommendation', alert.instruction)}
                   </p>
                 </div>
 
@@ -349,7 +352,7 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
             className="flex-1 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors"
           >
             <ExternalLink className="w-3.5 h-3.5 text-indigo-600" />
-            <span>{uiText('alerts.officialPortal')}</span>
+            <span>{isOfficial ? 'SACHET bulletin' : 'View source'}</span>
           </a>
         ) : (
           <div className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-500 border border-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5">

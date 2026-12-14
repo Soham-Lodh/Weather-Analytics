@@ -8,6 +8,7 @@ import { titleSimilarity } from './contentHash';
 export interface CorrelationCandidate {
   id: string;
   title: string;
+  city?: string | null;
   event_type: string;
   state: string | null;
   district: string | null;

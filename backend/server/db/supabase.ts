@@ -104,3 +104,15 @@ export async function supabaseRest<T>(path: string, init: RequestInit = {}): Pro
 
   throw lastError;
 }
+
+// Caller supplies a stable order including the primary key.
+export async function readPages<T>(query: string): Promise<T[]> {
+  const rows: T[] = [];
+  const pageSize = 200;
+  for (let i = 0; i < 100; i++) {
+    const page = await supabaseRest<T[]>(`${query}&offset=${rows.length}&limit=${pageSize}`);
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+  throw new Error('Paged read exceeded processing budget');
+}

@@ -1,3 +1,5 @@
+import type { SachetAlert } from '../types/disaster';
+import { isPointInPolygon, minDistanceToPolygon } from './relevanceEngine';
 /**
  * Present-layer location-based disaster alert engine (spec section 1).
  *
@@ -90,6 +92,9 @@ export function distanceKm(lat1: number, lng1: number, lat2: number, lng2: numbe
 }
 
 export interface ProximityAlertEventInput {
+  official?: SachetAlert;
+  locationConfidence?: number;
+  stale?: boolean;
   id: string;
   eventKey?: string | null;
   title: string;
@@ -110,6 +115,23 @@ export interface ProximityAlertEventInput {
   verificationMethod?: string | null;
   verificationReason?: string | null;
   sourceCount?: number | null;
+}
+
+export function coverageDistanceKm(event: ProximityAlertEventInput, lat: number, lng: number): number {
+  const a = event.official;
+  if (a?.approximate || event.stale || (event.verificationMethod === 'SOURCE_WEIGHTED' && (event.locationConfidence ?? 1) < 0.5)) return Infinity;
+  const polygons = a?.polygons ?? (a?.polygon ? [a.polygon] : []);
+  const circles = a?.circles ?? (a?.circle ? [a.circle] : []);
+  if (polygons.length || circles.length) {
+    let nearest = Infinity;
+    for (const p of polygons) {
+      if (isPointInPolygon([lat, lng], p.coordinates)) return 0;
+      nearest = Math.min(nearest, minDistanceToPolygon([lat, lng], p.coordinates));
+    }
+    for (const c of circles) nearest = Math.min(nearest, Math.max(0, distanceKm(lat, lng, ...c.center) - c.radiusKm));
+    return nearest;
+  }
+  return event.latitude == null || event.longitude == null ? Infinity : distanceKm(lat, lng, event.latitude, event.longitude);
 }
 
 export interface ProximityAlert {
@@ -159,19 +181,11 @@ export function buildProximityAlert(
   userLng: number,
   options: { requestedRadiusKm?: number | null } = {},
 ): ProximityAlert | null {
-  if (!isAlertableEvent(event)) return null;
-  if (
-    typeof event.latitude !== 'number' ||
-    typeof event.longitude !== 'number' ||
-    !Number.isFinite(event.latitude) ||
-    !Number.isFinite(event.longitude)
-  ) {
-    return null; // no trusted coordinates -> no proximity claim
-  }
+  if (!isAlertableEvent(event) || event.stale || (event.startedAt && Date.parse(event.startedAt) > Date.now())) return null;
 
   const radiusKm = effectiveRadiusKm(event.eventType, options.requestedRadiusKm);
-  const dist = distanceKm(userLat, userLng, event.latitude, event.longitude);
-  if (dist > radiusKm) return null;
+  const dist = coverageDistanceKm(event, userLat, userLng);
+  if (!Number.isFinite(dist) || dist > radiusKm) return null;
 
   const severity = event.severity || 'Unknown';
   const insideRadius = true;
@@ -206,7 +220,7 @@ export function buildProximityAlert(
     verificationMethod: event.verificationMethod ?? null,
     verificationReason: event.verificationReason ?? null,
     sourceCount: Number(event.sourceCount || 0),
-    dedupeKey: `${PROXIMITY_ALERT_VERSION}:${event.id}`,
+    dedupeKey: event.official ? `sachet:${event.eventKey}:${event.severity}` : `${PROXIMITY_ALERT_VERSION}:${event.id}`,
   };
 }
 

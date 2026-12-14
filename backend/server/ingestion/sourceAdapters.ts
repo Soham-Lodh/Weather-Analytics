@@ -1,5 +1,5 @@
 import { searchGoogleNews } from '../googleNews';
-import { getSachetAlerts } from '../sachet';
+import { enrichSachet, getSachetAlerts, supplementBulletin } from '../sachet';
 import type { SourceKey } from '../lib/sourceRegistry';
 
 export type SourceType = 'OFFICIAL' | 'NEWS' | 'SOCIAL' | 'DATASET' | 'CITIZEN';
@@ -35,27 +35,30 @@ export interface SourceAdapter {
   healthCheck(): Promise<SourceHealth>;
 }
 
-function isMostlyEnglishText(text: string): boolean {
-  const letters = [...text].filter((char) => /\p{L}/u.test(char));
-  if (letters.length < 12) return true;
-  const latinLetters = letters.filter((char) => /\p{Script=Latin}/u.test(char));
-  return latinLetters.length / letters.length >= 0.85;
-}
-
 export class SachetCapAdapter implements SourceAdapter {
   sourceKey: SourceKey = 'sachet-cap';
   type: SourceType = 'OFFICIAL';
+  snapshot?: Awaited<ReturnType<typeof getSachetAlerts>>;
 
   async fetchRecent(): Promise<RawObservation[]> {
     if (process.env.SOURCE_SACHET_ENABLED === 'false') return [];
     const result = await getSachetAlerts();
-    return result.alerts.filter((alert) => isMostlyEnglishText([
-      alert.headline,
-      alert.event,
-      alert.description,
-      alert.instruction,
-      alert.areaDesc,
-    ].filter(Boolean).join(' '))).map((alert) => ({
+    if (result.cacheStatus === 'FALLBACK_SNAPSHOT') throw new Error('SACHET refresh failed, retaining previous warnings');
+    this.snapshot = { ...result, cancelled: [...result.cancelled] };
+    const alerts = await enrichSachet(result.alerts, this.snapshot.cancelled);
+    // Translation and geocoding are optional. Bound their impact on dispatch.
+    let cursor = 0;
+    const deadline = Date.now() + 4000;
+    const workers = Array.from({ length: 2 }, async () => {
+      while (cursor < alerts.length && Date.now() < deadline) {
+        const i = cursor++;
+        const copy = { ...alerts[i] };
+        await supplementBulletin(copy);
+        if (Date.now() < deadline) alerts[i] = copy;
+      }
+    });
+    await Promise.race([Promise.allSettled(workers), new Promise(resolve => setTimeout(resolve, 4000).unref())]);
+    return alerts.map((alert) => ({
       sourceKey: this.sourceKey,
       sourceType: this.type,
       externalId: alert.identifier,
@@ -69,7 +72,7 @@ export class SachetCapAdapter implements SourceAdapter {
       locationText: alert.areaDesc,
       eventCategory: alert.category,
       instruction: alert.instruction,
-      metadata: { etag: result.etag, cacheStatus: result.cacheStatus },
+      metadata: { lat: alert.centroid?.[0], lng: alert.centroid?.[1], etag: result.etag, cacheStatus: result.cacheStatus },
     }));
   }
 
@@ -87,14 +90,14 @@ export class GoogleNewsAdapter implements SourceAdapter {
 
   constructor(
     sourceKey: SourceKey = 'google-news-rss',
-    private readonly query = 'India disaster weather alert',
+    private readonly query = 'India (flood OR cyclone OR earthquake OR landslide)',
   ) {
     this.sourceKey = sourceKey;
   }
 
   async fetchRecent(): Promise<RawObservation[]> {
     if (process.env.SOURCE_GOOGLE_NEWS_ENABLED === 'false') return [];
-    const articles = await searchGoogleNews(this.query, { isCurrentNews: true, windowHours: 72, maxResults: 20 });
+    const articles = await searchGoogleNews(this.query, { isCurrentNews: true, windowHours: 72, maxResults: 20, throwOnError: true });
     const retrievedAt = new Date().toISOString();
     return articles.map((article) => ({
       sourceKey: this.sourceKey,
@@ -123,8 +126,8 @@ export class GoogleNewsAdapter implements SourceAdapter {
 export function getConfiguredSourceAdapters(): SourceAdapter[] {
   return [
     new SachetCapAdapter(),
-    new GoogleNewsAdapter('google-news-rss', 'India disaster weather alert'),
-    new GoogleNewsAdapter('national-news', 'site:thehindu.com OR site:indianexpress.com OR site:hindustantimes.com India flood cyclone earthquake landslide weather alert'),
-    new GoogleNewsAdapter('regional-news', 'India state regional news flood cyclone heavy rain landslide alert'),
+    new GoogleNewsAdapter('google-news-rss', 'India (flood OR cyclone OR earthquake OR landslide)'),
+    new GoogleNewsAdapter('national-news', 'India (thunderstorm OR lightning OR hailstorm OR wildfire)'),
+    new GoogleNewsAdapter('regional-news', 'India ("heavy rain" OR "cold wave" OR heatwave OR avalanche)'),
   ];
 }

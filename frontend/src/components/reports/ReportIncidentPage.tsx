@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useRef, useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, CloudRain, Crosshair, FileText, Flame, Info, Loader2, MapPin,
   Paperclip, Send, ShieldCheck, Snowflake, Sun, Waves, Wind, Camera, Clock, History, X,
@@ -36,8 +36,13 @@ const STATUS_TONE: Record<string, string> = {
 
 interface ReportRow {
   id: string; report_text: string; reported_category: string; reported_at: string;
-  status: string; verification_score: number; verification_reason: string;
+  verification_phase?: string; status: string; verification_score: number; verification_reason: string;
   media_urls: string[] | null; accuracy_meters: number | null;
+}
+
+function reportStatus(report: ReportRow) {
+  return report.status === 'VERIFYING' && report.verification_phase
+    ? report.verification_phase.replaceAll('_', ' ') : report.status;
 }
 
 interface GeocodePlace { name: string; lat: number; lng: number; state?: string; district?: string }
@@ -63,20 +68,41 @@ export const ReportIncidentPage: React.FC = () => {
   // True when the attached coordinates came from manual search rather than GPS.
   const [isManualLocation, setIsManualLocation] = useState(false);
 
-  const loadHistory = useCallback(async () => {
+  const historyRequest = useRef(0);
+  const [historyError, setHistoryError] = useState(false);
+  const loadHistory = useCallback(async (background = false) => {
+    const request = ++historyRequest.current;
     if (!user) { setMyReports([]); setLoadingHistory(false); return; }
-    setLoadingHistory(true);
+    if (!background) setLoadingHistory(true);
     try {
       const response = await api.get<{ reports: ReportRow[] }>('/api/reports/mine');
+      if (request !== historyRequest.current) return;
+      setHistoryError(false);
       setMyReports(response.reports || []);
+      setSubmittedReport(current => response.reports.find(r => r.id === current?.id) ?? current);
     } catch {
-      setMyReports([]);
+      if (request === historyRequest.current) setHistoryError(true);
     } finally {
-      setLoadingHistory(false);
+      if (request === historyRequest.current) setLoadingHistory(false);
     }
   }, [user]);
 
-  useEffect(() => { void loadHistory(); }, [loadHistory]);
+  useEffect(() => { setSubmittedReport(null); setMyReports([]); void loadHistory(); }, [loadHistory]);
+
+  const awaitingDecision = [...myReports, submittedReport].some(r =>
+    (r?.status === 'PENDING' || r?.status === 'VERIFYING') && r.verification_phase !== 'MANUAL_REVIEW');
+  useEffect(() => {
+    if (!user || (!awaitingDecision && !historyError)) return;
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void loadHistory(true);
+    };
+    const poll = window.setInterval(refresh, 15000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(poll);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [user, awaitingDecision, historyError, loadHistory]);
 
   const useCurrentLocation = () => {
     setLocationError(null);
@@ -224,6 +250,7 @@ export const ReportIncidentPage: React.FC = () => {
       />
 
       {/* Success confirmation */}
+      {historyError && <p role="alert">Could not refresh report status. Retrying automatically.</p>}
       {submittedReport && (
         <div className="bg-[#ECF8F8] border border-[#B8BEC5]/60 rounded-3xl p-6 flex items-start gap-4">
           <CheckCircle2 className="w-6 h-6 text-[#0F1B29] shrink-0 mt-0.5" />
@@ -231,8 +258,7 @@ export const ReportIncidentPage: React.FC = () => {
             <h3 className="text-sm font-bold text-[#0F1B29]">Report received</h3>
             <p className="text-xs text-[#747F8D] mt-1 leading-relaxed">
               Reference <span className="font-mono">{submittedReport.id.slice(0, 8)}</span>. Status:{' '}
-              <strong>{submittedReport.status}</strong>. Verification runs automatically and nearby
-              corroborating evidence raises its score. You can track it below.
+              <strong>{reportStatus(submittedReport)}</strong>. {submittedReport.verification_reason}
             </p>
             <button type="button" onClick={() => setSubmittedReport(null)} className="mt-3 text-xs font-semibold text-[#0F1B29] underline cursor-pointer">
               Submit another report
@@ -481,10 +507,13 @@ export const ReportIncidentPage: React.FC = () => {
                 {myReports.map((report) => (
                   <div key={report.id} className="p-3.5 rounded-2xl border border-[#DDDDDD] space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <StatusBadge tone={STATUS_TONE[report.status] || 'neutral'}>{report.status}</StatusBadge>
+                      <StatusBadge tone={STATUS_TONE[report.status] || 'neutral'}>{reportStatus(report)}</StatusBadge>
                       <span className="text-[10px] text-[#747F8D]">{new Date(report.reported_at).toLocaleDateString('en-IN')}</span>
                     </div>
                     <p className="text-xs text-[#0F1B29] line-clamp-2 leading-relaxed">{report.report_text}</p>
+                    {report.verification_reason && (
+                      <p className="text-xs text-slate-600 break-words">{report.verification_reason}</p>
+                    )}
                     <div className="flex items-center justify-between text-[10px] text-[#747F8D]">
                       <span>{report.reported_category}</span>
                       <span>Score {Math.round((report.verification_score || 0) * 100)}%</span>

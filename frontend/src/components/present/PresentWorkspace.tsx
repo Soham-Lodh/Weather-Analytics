@@ -17,7 +17,6 @@ import { Radio, Layers, MapPin, RefreshCw, AlertTriangle } from 'lucide-react';
 import { uiText } from '../../lib/uiText';
 import { apiUrl } from '../../lib/api';
 import { canonicalEventToSachetAlert, type CanonicalEventDto } from '../../lib/canonicalEvents';
-import { dataCache } from '../../lib/dataCache';
 import { useRealtime } from '../../lib/useRealtime';
 import { useAuth } from '../../lib/AuthContext';
 import {
@@ -36,7 +35,9 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
 }) => {
   const { user } = useAuth();
   const [alerts, setAlerts] = useState<SachetAlert[]>([]);
-  const [etag, setEtag] = useState<string | null>(null);
+  const [feedNotice, setFeedNotice] = useState('');
+  const [offline, setOffline] = useState(false);
+  const refreshing = useRef(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [selectedAlert, setSelectedAlert] = useState<SachetAlert | null>(null);
   const [mobileTab, setMobileTab] = useState<'india' | 'nearme'>('india');
@@ -71,54 +72,56 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
     );
   }, []);
 
-  // Fetch database-backed canonical active events. This intentionally does not
-  // call SACHET, Google News, or AI during normal Present rendering.
   const fetchAlerts = async () => {
+    if (refreshing.current) return;
+    refreshing.current = true;
     try {
       const headers: Record<string, string> = {};
-      if (etagRef.current) {
-        headers['If-None-Match'] = etagRef.current;
-      }
-
-      const res = await fetch(apiUrl('/api/events/active'), { headers });
-
+      if (etagRef.current) headers['If-None-Match'] = etagRef.current;
+      const res = await fetch(apiUrl('/api/events/active'), { headers, signal: AbortSignal.timeout(45000) });
       if (res.status === 304) {
-        // Not modified, ETag cached
-        if (onFeedStatusChange) onFeedStatusChange('ETAG_CACHED', new Date().toISOString());
-        setIsLoading(false);
+        setOffline(false);
+        onFeedStatusChange?.('ETAG_CACHED', new Date().toISOString());
         return;
       }
-
-      if (res.ok) {
-        const data = await res.json();
-        const events = Array.isArray(data.items) ? data.items as CanonicalEventDto[] : [];
-        setAlerts(events.map(canonicalEventToSachetAlert));
-        if (data.etag) {
-          etagRef.current = data.etag;
-          setEtag(data.etag);
-        }
-        if (onFeedStatusChange) {
-          onFeedStatusChange(
-            data.cacheStatus === 'SEED_FALLBACK' ? 'FALLBACK_SNAPSHOT' : 'LIVE_FETCH',
-            data.retrievedAt || new Date().toISOString()
-          );
-        }
-      }
+      if (!res.ok) throw new Error(`Active feed HTTP ${res.status}`);
+      const data = await res.json();
+      if (!Array.isArray(data.items)) throw new Error('Invalid active feed');
+      const items = (data.items as CanonicalEventDto[]).map(canonicalEventToSachetAlert);
+      setAlerts(items);
+      setSelectedAlert(current => current && (items.find(item => item.identifier === current.identifier) ?? null));
+      etagRef.current = res.headers.get('ETag');
+      setOffline(false);
+      setFeedNotice((data.notices || []).join(' '));
+      onFeedStatusChange?.(data.notices?.length ? 'FALLBACK_SNAPSHOT' : 'LIVE_FETCH', data.retrievedAt);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
-      }
-      console.error('Failed to fetch canonical active events:', err);
-      if (onFeedStatusChange) onFeedStatusChange('ERROR', new Date().toISOString());
+      setOffline(true);
+      etagRef.current = null;
+      console.warn('Present feed unavailable', err);
+      onFeedStatusChange?.('ERROR', new Date().toISOString());
     } finally {
+      refreshing.current = false;
       setIsLoading(false);
     }
   };
 
+  // Expire local results even while the API is offline.
+  useEffect(() => {
+    const next = Math.min(...alerts.map(a => Date.parse(a.expires)).filter(Number.isFinite),
+      serverProximity ? Date.parse(serverProximity.alert.expires) : Infinity);
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => {
+      setAlerts(items => items.filter(a => Date.parse(a.expires) > Date.now()));
+      setServerProximity(r => r && Date.parse(r.alert.expires) > Date.now() ? r : null);
+      setSelectedAlert(a => a && Date.parse(a.expires) > Date.now() ? a : null);
+    }, Math.max(0, Math.min(2147483647, next - Date.now() + 10)));
+    return () => window.clearTimeout(timer);
+  }, [alerts, serverProximity]);
+
   // Initial fetch and 30-sec polling
   useEffect(() => {
     void fetchAlerts();
-    const interval = setInterval(fetchAlerts, 60000);
+    const interval = setInterval(fetchAlerts, 30000);
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         void fetchAlerts();
@@ -134,13 +137,13 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
 
   // Run 5-Case Geospatial Relevance Engine whenever alerts or user location updates
   useEffect(() => {
-    if (alerts.length > 0 && userLocation) {
+    if (!offline && alerts.length > 0 && userLocation) {
       const results = evaluateAllAlertsRelevance(alerts, userLocation);
       setRelevanceResults(results);
     } else {
       setRelevanceResults([]);
     }
-  }, [alerts, userLocation]);
+  }, [alerts, userLocation, offline]);
 
   // ---- Server-driven proximity alerts (spec section 1) ---------------------
   // The BACKEND decides whether the active disaster set intersects the user's
@@ -152,10 +155,12 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
       setServerProximity(null);
       return;
     }
+    setServerProximity(null);
     let cancelled = false;
     const check = async () => {
       try {
-        const result = await fetchServerProximityAlerts(userLocation, Boolean(user));
+        const location = userLocation && (userLocation.isCustomLookup || Date.now() - userLocation.timestamp < 30 * 60000) ? userLocation : null;
+        const result = await fetchServerProximityAlerts(location, Boolean(user));
         if (cancelled) return;
         setServerProximityError(null);
         setServerProximity(topProximityAlert(result.all));
@@ -167,6 +172,7 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
         }
       } catch (err) {
         if (!cancelled) {
+          setServerProximity(null);
           setServerProximityError((err as Error).message);
           // Distinguish "no nearby disasters" from "the check failed" in logs
           console.warn('[present] proximity check failed:', (err as Error).message);
@@ -179,18 +185,18 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [user, userLocation?.lat, userLocation?.lng]);
+  }, [user, userLocation]);
 
   // True realtime: database-triggered broadcast when a verified event appears
   // or changes. Refresh the map immediately instead of waiting for polling;
   // a SACHET-style toast surfaces the event through the relevance engine.
   useRealtime({
-    eventRadiusKm: userLocation ? 500 : null,
+    eventRadiusKm: null,
     referenceLat: userLocation?.lat ?? null,
     referenceLng: userLocation?.lng ?? null,
     onEvent: () => {
       void fetchAlerts();
-      if (onFeedStatusChange) onFeedStatusChange('LIVE_FETCH', new Date().toISOString());
+
     },
   });
 
@@ -204,45 +210,15 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
     .filter((r) => r.status !== 'NOT_RELEVANT')
     .map((r) => r.alert);
 
-  const topRelevance =
-    relevanceResults.find((r) => r.isInsideBoundary && r.status !== 'NOT_RELEVANT') ||
-    // Server-verified proximity result (authoritative for registered users
-    // whose home location differs from the browser location).
-    serverProximity ||
-    null;
+  const matched = serverProximity && alerts.find(a =>
+    !a.stale && !a.approximate && Date.parse(a.effective) <= Date.now() &&
+    a.severity === serverProximity.alert.severity &&
+    (a.id === serverProximity.alert.id || a.identifier === serverProximity.alert.identifier));
+  const topRelevance = !offline && matched && serverProximity ? { ...serverProximity, alert: matched } : null;
 
-  const handleSelectAlert = async (alert: SachetAlert) => {
-    setSelectedAlert(alert);
-
-    if (alert.id) {
-      const cacheKey = dataCache.normalizeKey(['event', alert.id]);
-      const cached = dataCache.get<SachetAlert>('eventDetail', cacheKey);
-      if (cached && !cached.stale) {
-        setSelectedAlert(cached.value);
-        return;
-      }
-
-      try {
-        const data = await dataCache.dedupe<SachetAlert>(
-          'eventDetail',
-          cacheKey,
-          async () => {
-            const res = await fetch(apiUrl(`/api/events/${alert.id}`));
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const result = await res.json();
-            if (result.event) {
-              return canonicalEventToSachetAlert(result.event);
-            }
-            return alert;
-          },
-          { ttlSeconds: 120, staleSeconds: 60 },
-        );
-        setSelectedAlert(data);
-      } catch {
-        // Keep the summary data from the list
-      }
-    }
-  };
+  // The list contains the full canonical DTO. A second lookup could be stale
+  // or race a subsequent selection, especially during a cold start.
+  const handleSelectAlert = (alert: SachetAlert) => setSelectedAlert(alert);
 
   const handleCheckCustomLocation = (loc: UserLocation) => {
     setUserLocation(loc);
@@ -285,7 +261,7 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
           }`}
         >
           <Layers className="w-3.5 h-3.5" />
-          <span>{uiText('present.indiaOverview', { count: alerts.length || nearbyAlerts.length })}</span>
+          <span>{uiText('present.indiaOverview', { count: alerts.length })}</span>
         </button>
         <button
           type="button"
@@ -308,11 +284,19 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
               {uiText('present.mapTitle')}
             </h2>
             <span className="text-xs px-2.5 py-0.5 rounded-full bg-[#ECF8F8] text-[#0F1B29] font-mono font-medium border border-[#DDDDDD]">
-              {uiText('present.indiaOverview', { count: alerts.length || nearbyAlerts.length })}
+              {uiText('present.indiaOverview', { count: alerts.length })}
             </span>
           </div>
         </div>
 
+        {serverProximityError && <p role="status" className="text-sm text-amber-800">Nearby warning check unavailable. Retrying automatically.</p>}
+        {offline ? (
+          <p role="alert" className="text-sm text-amber-800">Could not refresh alerts. Any remaining alerts are cached. Retrying automatically.</p>
+        ) : feedNotice ? (
+          <p role="status" className="text-sm text-amber-800">{feedNotice}</p>
+        ) : !isLoading && !alerts.length && (
+          <p role="status" className="text-sm text-slate-600">No current alerts in the latest update.</p>
+        )}
         {isLoading ? (
           <IndiaMapSkeleton />
         ) : (
@@ -324,6 +308,25 @@ export const PresentWorkspace: React.FC<PresentWorkspaceProps> = ({
               userCoordinates={userLocation ? [userLocation.lat, userLocation.lng] : undefined}
             />
 
+            {alerts.length > 0 && (
+              <details className="rounded-2xl border border-[#DDDDDD] bg-white" open={displayAlerts.length < alerts.length || undefined}>
+                <summary className="cursor-pointer px-4 py-3 text-sm font-semibold">
+                  All alerts ({alerts.length}){displayAlerts.length < alerts.length ? ` · ${alerts.length - displayAlerts.length} without map coordinates` : ''}
+                </summary>
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+                  {alerts.map(a => (
+                    <button key={a.id} onClick={() => handleSelectAlert(a)}
+                      className="block text-left w-full px-4 py-3 text-sm break-words hover:bg-[#ECF8F8]">
+                      <span className="block font-semibold">
+                        {a.feedOrigin === 'NDMA_SACHET_LIVE' ? 'SACHET' : a.sourceAgency || 'Verified event'} · {a.severity} · {a.areaDesc}
+                      </span>
+                      {Date.parse(a.effective) > Date.now() && <span>Starts {new Date(a.effective).toLocaleString('en-IN')} · </span>}
+                      {a.headline}
+                    </button>
+                  ))}
+                </div>
+              </details>
+            )}
             {!userLocation && (
               <div className="rounded-2xl bg-white border border-dashed border-[#DDDDDD] px-4 py-3 shadow-sm flex items-center gap-3">
                 <MapPin className="w-5 h-5 text-[#0F1B29] shrink-0" />

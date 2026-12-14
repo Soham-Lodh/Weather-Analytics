@@ -1,5 +1,5 @@
 import type { RelevanceResult, SachetAlert, UserLocation } from '../types/disaster';
-import { api } from './api';
+import { api, apiUrl } from './api';
 
 /**
  * Server-driven proximity alerts (spec section 1).
@@ -75,7 +75,7 @@ export function proximityAlertToSachetAlert(alert: ProximityAlertDto): SachetAle
     effective: alert.startedAt || sent,
     expires: alert.presentUntil || new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     isExpired: false,
-    feedOrigin: 'VERIFIED_SNAPSHOT',
+    feedOrigin: alert.eventKey?.startsWith('sachet-') ? 'NDMA_SACHET_LIVE' : 'VERIFIED_SNAPSHOT',
   };
 }
 
@@ -148,6 +148,7 @@ export async function fetchServerProximityAlerts(
     // are only a fallback when no home location is saved.
     const params = new URLSearchParams();
     if (userLocation) {
+      if (userLocation.isCustomLookup) params.set('custom', 'true');
       params.set('lat', String(userLocation.lat));
       params.set('lng', String(userLocation.lng));
     }
@@ -164,7 +165,7 @@ export async function fetchServerProximityAlerts(
     });
     // Raw fetch: guests have no Authorization header and the api helper would
     // attach one when a stale session exists; guests must stay anonymous.
-    const res = await fetch(`/api/events/nearby-alerts?${params.toString()}`, {
+    const res = await fetch(apiUrl(`/api/events/nearby-alerts?${params.toString()}`), {
       headers: { 'Content-Type': 'application/json' },
     });
     if (!res.ok) {
