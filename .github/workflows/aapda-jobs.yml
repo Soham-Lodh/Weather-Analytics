@@ -1,17 +1,5 @@
-# Aapda Drishti — production job scheduler.
-#
-# Tiered cadence (see README "Background jobs"):
-#   */10 * * * *  → ingest + notifications  (life-safety: SACHET warnings, alert dispatch)
-#   */15 * * * *  → lifecycle               (evidence-based present→past transitions)
-#   */5 * * * *   → verify-reports          (citizen report pipeline)
-#   20 */6 * * *  → reconcile               (six-hour data reconciliation per architecture diagram)
-#   40 */6 * * *  → embeddings              (backfill vectors, six-hour)
-#   40 */12 * * * → discovery               (Past layer: DB-first multi-source research, twice daily)
-#   0 3 * * 0     → backfill                (weekly Past layer top-up: catalog seed + discovery)
-#
-# Requires repository secrets: API_BASE_URL (e.g. https://api.example.com) and
-# CRON_SECRET. Dispatch still runs when a news source fails.
 name: aapda-jobs
+run-name: Scheduler ${{ github.event.schedule || inputs.task }}
 
 on:
   schedule:
@@ -22,82 +10,34 @@ on:
     - cron: '40 */6 * * *'
     - cron: '40 */12 * * *'
     - cron: '0 3 * * 0'
-  workflow_dispatch: # manual trigger for testing
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Check authenticates without running workers. Other options execute real jobs.
+        type: choice
+        default: check
+        options: [check, standard, ingest, notifications, lifecycle, verify-reports, reconcile, embeddings, discovery, backfill]
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
-  high-frequency:
-    concurrency: aapda-ingest
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/10 * * * *'
+  dispatch:
+    if: github.repository == 'Soham-Lodh/Weather-Analytics' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    timeout-minutes: 13
+    timeout-minutes: 25
+    concurrency:
+      group: aapda-${{ github.event.schedule || inputs.task }}
+      cancel-in-progress: false
     steps:
-      - name: Ingest sources
-        run: |
-          curl -fsS -o /dev/null --max-time 240 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/ingest" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-      - name: Dispatch notifications
-        if: always()
-        run: |
-          curl -fsS -o /dev/null --max-time 240 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/notifications" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-
-  lifecycle:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Advance lifecycle
-        run: |
-          curl -fsS -o /dev/null --max-time 240 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/lifecycle" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-
-  verify-reports:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - name: Verify citizen reports
-        run: |
-          curl -fsS -o /dev/null --max-time 300 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/verify-reports" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-
-  six-hour-reconciliation:
-    # The "6-hour data reconciliation" tier from the architecture diagram.
-    if: github.event.schedule == '20 */6 * * *' || github.event.schedule == '40 */6 * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Reconcile evidence
-        if: github.event.schedule == '20 */6 * * *'
-        run: |
-          curl -fsS -o /dev/null --max-time 420 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/reconcile" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-      - name: Backfill embeddings
-        if: github.event.schedule == '40 */6 * * *'
-        run: |
-          curl -fsS -o /dev/null --max-time 420 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/embeddings" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-
-  past-discovery:
-    # Past layer: checks what is already present, researches the rest.
-    if: github.event.schedule == '40 */12 * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Discover missing Past layer events
-        run: |
-          curl -fsS -o /dev/null --max-time 540 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/discovery" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
-
-  weekly:
-    if: github.event.schedule == '0 3 * * 0'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Historical backfill
-        run: |
-          curl -fsS -o /dev/null --max-time 600 -X POST "${{ secrets.API_BASE_URL }}/api/jobs/backfill" \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Trigger scheduled workers
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          TASK: ${{ inputs.task }}
+          API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: node .github/scripts/dispatch.mjs

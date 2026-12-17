@@ -1,4 +1,4 @@
-import { Router, Request, Response, NextFunction } from 'express';
+import { Router, Request, Response } from 'express';
 import { createHash } from 'node:crypto';
 import multer from 'multer';
 import { severityValue } from './lib/verification';
@@ -55,13 +55,13 @@ import {
   forbidden,
   notFound,
   sendError,
-  unauthorized,
   unavailable,
 } from './lib/httpError';
 import { researchHistoricalDisaster, titleCaseEventName, type PersistedResearch } from './lib/researchOrchestrator';
 import { classifyChatIntent } from './lib/chatIntent';
 import { runPastDiscoveryJob } from './jobs/pastDiscoveryJob';
-import { getSchedulerStatus, recentMaintenanceRun } from './jobs/scheduler';
+import { getSchedulerStatus, recentMaintenanceRun, recentScheduledRun } from './jobs/scheduler';
+import { authenticateCron } from './jobs/cronAuth';
 import { scoreReportRisk } from './lib/reportRisk';
 import {
   REPORT_MAX_ACCURACY_METERS,
@@ -2408,7 +2408,7 @@ function idleManualJobState(): ManualJobState {
 router.post('/admin/jobs/:job', requireAuth, requireAdmin, (req: Request, res: Response) => {
   try {
     const key = req.params.job;
-    const job = ADMIN_JOB_MAP[key];
+    const job = Object.hasOwn(ADMIN_JOB_MAP, key) && ADMIN_JOB_MAP[key];
     if (!job) throw notFound(`Unknown job: ${key}`);
 
     const existing = manualJobStates.get(key);
@@ -2451,7 +2451,7 @@ router.post('/admin/jobs/:job', requireAuth, requireAdmin, (req: Request, res: R
 router.get('/admin/jobs/:job/status', requireAuth, requireAdmin, (req: Request, res: Response) => {
   try {
     const key = req.params.job;
-    if (!ADMIN_JOB_MAP[key]) throw notFound(`Unknown job: ${key}`);
+    if (!Object.hasOwn(ADMIN_JOB_MAP, key)) throw notFound(`Unknown job: ${key}`);
     res.json({ job: key, state: manualJobStates.get(key) || idleManualJobState() });
   } catch (error) {
     sendError(res, error);
@@ -2968,33 +2968,29 @@ router.post('/auth/forgot-password', async (req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// Cron job endpoints (CRON_SECRET protected; never exposed to the frontend)
+// Cron endpoints accept Supabase credentials or the production Actions workflow.
 // ---------------------------------------------------------------------------
 
-function requireCronSecret(req: Request, res: Response, next: NextFunction): void {
-  const secret = process.env.CRON_SECRET;
-  if (!secret) {
-    sendError(res, unavailable('Job scheduling not configured (set CRON_SECRET)'));
-    return;
-  }
-  const provided = req.headers['x-cron-secret'] || req.body?.cronSecret;
-  if (provided !== secret) {
-    sendError(res, unauthorized('Invalid cron secret'));
-    return;
-  }
-  next();
-}
-
-router.post('/jobs/:job', requireCronSecret, async (req: Request, res: Response) => {
+router.post('/jobs/:job', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
-    const job = ADMIN_JOB_MAP[req.params.job];
-    if (!job) throw notFound(`Unknown job: ${req.params.job}`);
-    const maintenance = req.params.job === 'embeddings' ? 'embedding' : req.params.job === 'discovery' ? 'past_discovery' : null;
-    if (maintenance && await recentMaintenanceRun(maintenance)) {
-      res.json({ success: true, result: { jobType: maintenance, status: 'SKIPPED', reason: 'Recently completed' } });
+    const key = req.params.job;
+    if (key !== 'check' && !Object.hasOwn(ADMIN_JOB_MAP, key)) throw notFound('Unknown job');
+    const caller = await authenticateCron(req, key);
+    if (key === 'check') {
+      res.json({ success: true, result: { jobType: 'check', status: 'COMPLETED' } });
       return;
     }
-    const result = await job();
+    const maintenance = key === 'embeddings' ? 'embedding' : key === 'discovery' ? 'past_discovery' : null;
+    const recent = maintenance ? await recentMaintenanceRun(maintenance)
+      : caller === 'schedule' && await recentScheduledRun(key);
+    if (recent) {
+      res.json({ success: true, result: { jobType: maintenance || key, status: 'SKIPPED', reason: 'Recently completed' } });
+      return;
+    }
+    const result = key === 'backfill' && caller !== 'external'
+      ? await runHistoricalBackfillJob(true)
+      : await ADMIN_JOB_MAP[key]();
     const failed = ['FAILED', 'PARTIAL'].includes((result as {status: string}).status);
     res.status(failed ? 503 : 200).json({ success: !failed, result });
   } catch (error) {

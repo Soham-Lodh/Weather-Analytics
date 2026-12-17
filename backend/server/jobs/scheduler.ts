@@ -80,7 +80,23 @@ function effectiveIntervalMs(job: ScheduledJob): number {
 // Live alerts and citizen verification always keep their original cadence.
 export async function recentMaintenanceRun(name: string, now = Date.now()): Promise<number | null> {
   if (name !== 'embedding' && name !== 'past_discovery') return null;
-  const interval = name === 'embedding' ? EMBEDDING_INTERVAL : DISCOVERY_INTERVAL;
+  return recentCompletion(name, name === 'embedding' ? EMBEDDING_INTERVAL : DISCOVERY_INTERVAL, now);
+}
+
+// GitHub is a backup. Do not repeat a successful Supabase/Render run
+// immediately. Keep notification dispatch independent after fresh ingestion.
+export async function recentScheduledRun(key: string, now = Date.now()): Promise<number | null> {
+  switch (key) {
+    case 'ingest': return recentCompletion('ingestion', Math.min(INGEST_INTERVAL, 5 * 60000), now);
+    case 'verify-reports': return recentCompletion('citizen_verification', Math.min(CITIZEN_INTERVAL, 60000), now);
+    case 'lifecycle': return recentCompletion('lifecycle', Math.min(LIFECYCLE_INTERVAL, 15 * 60000), now);
+    case 'reconcile': return recentCompletion('reconciliation', Math.min(RECONCILE_INTERVAL, 10 * 60000), now);
+    case 'backfill': return recentCompletion('backfill', 24 * 3600000, now);
+    default: return null;
+  }
+}
+
+async function recentCompletion(name: string, interval: number, now: number): Promise<number | null> {
   const since = encodeURIComponent(new Date(now - interval).toISOString());
   const [last] = await supabaseRest<{ finished_at: string }[]>(
     `job_runs?job_type=eq.${name}&status=eq.COMPLETED&finished_at=gt.${since}&select=finished_at&order=finished_at.desc&limit=1`,

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { cache } from '../server/lib/cache';
 import { buildFilteredIndiaArchive } from '../server/aiGateway';
 
 test('1990s archive filter returns era-discovered disasters without requiring RSS citations', async () => {
@@ -11,6 +12,9 @@ test('1990s archive filter returns era-discovered disasters without requiring RS
 });
 
 test('RSS outage only returns matching historical dossiers with their catalog provenance', async t => {
+  // The earlier discovery test may have populated both caches from live RSS.
+  cache.clear('evidence');
+  cache.clear('news');
   t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
   const items = await buildFilteredIndiaArchive(1, {
     decadeFilter: '1990s', categoryFilter: 'Cyclone', stateFilter: 'Odisha',

@@ -227,23 +227,42 @@ cd backend  && npm install && npm run dev
 
 ## Background jobs
 
-**Production scheduling.** The Render web service runs `npm start` (`node dist/server.cjs`),
-which boots the Express API **and** the in-process scheduler in the same Node process
-(`server.ts` calls `startJobScheduler()` on listen). The scheduler is
-the primary production scheduler: it starts with the service, re-arms after every run,
-never stops on job failure (per-job exponential failure backoff, 30 min cap), and
-serialises runs via `job_runs` + per-job locks. The GitHub Actions cron
-(`.github/workflows/aapda-jobs.yml`) remains an independent safety net — both schedulers
-are idempotent under overlap.
+Render starts the scheduler in the API process. Supabase Cron can call the same workers over HTTPS. GitHub Actions runs an independent backup. A Supabase Vault value is not available to GitHub Actions.
 
-External trigger: `POST /api/jobs/:job` with header `x-cron-secret: $CRON_SECRET`.
-Job names: `ingest`, `reconcile`, `lifecycle`, `embeddings`, `verify-reports`,
-`notifications`, `backfill`, `discovery`. Each run is recorded in `job_runs` (status,
-counts, errors, duration) and visible in the admin console. Admins can trigger the
-identical job bodies manually via `POST /api/admin/jobs/:job`.
+| Worker endpoint | GitHub backup (UTC) |
+| --- | --- |
+| ingest then notifications | Every 10 minutes |
+| verify-reports | Every 5 minutes |
+| lifecycle | Every 15 minutes |
+| reconcile | Minute 20 every 6 hours |
+| embeddings | Minute 40 every 6 hours |
+| discovery | Minute 40 every 12 hours |
+| backfill | Sunday 03:00 |
 
-Recommended cadence: ingest every 10 min; reconcile hourly; lifecycle every 15 min;
-notifications every 5 min; embeddings every 30 min; backfill weekly.
+### Deploy and verify
+
+1. Build the backend from source with a current Node 22 or 24 runtime, `npm ci` and `npm run build`. Run `npm start`. The deployment needs the existing [worker migration](supabase/migrations/202612140001_present_pipeline.sql). The scheduler repair adds no migration.
+2. On production, the [workflow](.github/workflows/aapda-jobs.yml) uses the Render origin `https://weather-analytics-j0i1.onrender.com` by default. It requests a separate short-lived [GitHub identity token](https://docs.github.com/en/actions/reference/security/oidc) for each job. The server validates the signature, issuer, time, endpoint audience, repository and owner IDs, workflow, event and master branch. This trust applies only on the production service identified by Render's own `RENDER_EXTERNAL_HOSTNAME`. No GitHub cron secret is required there. A service rename requires updating the trusted hostname and origin together.
+3. From the default branch, run **Actions → aapda-jobs → Run workflow → check**. This authenticates against `POST /api/jobs/check` without running a worker. The other manual choices perform real operations. **standard** runs ingest, notifications, lifecycle and verification. Retrying an old failed run reuses its old workflow.
+4. For Supabase Cron, retain `POST /api/jobs/<worker>` and the `x-cron-secret` header. The value in [Supabase Vault](https://supabase.com/docs/guides/functions/schedule-functions) must match Render's `CRON_SECRET`. Rotate exposed values in both places and test the check endpoint. Keep credentials out of SQL literals, workflow files, client code and logs. For a separate trusted HTTPS deployment, configure GitHub's `API_BASE_URL` and matching Actions secret `CRON_SECRET`. An origin or an origin ending in /api is accepted.
+5. Inspect **Admin → Jobs** and the actual HTTP status for each run. A successful SQL invocation of `net.http_post` queues a request. Check the subsequent HTTP response as well. Avoid sharing raw job commands, headers or response bodies. These read-only queries show timing and status without printing secrets.
+
+```sql
+-- Supabase Cron, when enabled
+select jobid, jobname, schedule, active from cron.job order by jobid;
+select jobid, start_time, end_time, status from cron.job_run_details
+order by start_time desc limit 30;
+
+-- pg_net, when used by the schedule
+select id, created, status_code, timed_out, error_msg is not null as transport_error
+from net._http_response order by created desc limit 30;
+
+-- Application worker outcomes
+select job_type, started_at, finished_at, status, records_processed, records_rejected
+from public.job_runs order by started_at desc limit 30;
+```
+
+HTTP 401 means authentication failed. HTTP 404 on **check** usually means the wrong origin or an old backend build. HTTP 503 can mean missing configuration or a failed or partial worker. Review job history before retrying. GitHub checks for recent successful runs and respects existing worker leases. Notification dispatch gets an independent attempt even if ingestion fails. GitHub waits for the actual backfill result. Admin and Supabase retain the existing quick backfill acknowledgment, so check the final database row for those requests.
 
 ## Search & RAG
 

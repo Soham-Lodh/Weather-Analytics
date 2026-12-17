@@ -17,6 +17,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "fast-xml-parser": "^5.11.0",
+    "jose": "^6.3.1",
     "multer": "^2.2.0",
     "nodemailer": "^10.0.10"
   },
