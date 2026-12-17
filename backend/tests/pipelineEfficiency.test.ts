@@ -154,9 +154,11 @@ test('embedding worker joins current metadata, shares calls and writes only miss
 
 test('news readers share RSS across display limits but handle outages independently and retry', async t => {
   let reads = 0;
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   await fixture(t, () => {
     reads++;
-    if (reads === 1) return new Response('', { status: 429 });
+    if (reads === 1) return new Response('', { status: 429, headers: { 'Retry-After': '90' } });
     return new Response('<rss><channel><title>News</title></channel></rss>');
   });
   const query = 'Odisha flood';
@@ -166,7 +168,10 @@ test('news readers share RSS across display limits but handle outages independen
   ]);
   assert.deepEqual(fallback, { status: 'fulfilled', value: [] });
   assert.equal(strict.status, 'rejected');
+  now += 70000;
+  await assert.rejects(searchGoogleNews('Kerala flood', { throwOnError: true }), /429/);
   assert.equal(reads, 1);
+  now += 21000;
   assert.deepEqual(await searchGoogleNews(query, { throwOnError: true }), []);
   assert.equal(reads, 2);
 });

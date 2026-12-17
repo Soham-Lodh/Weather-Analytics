@@ -314,7 +314,7 @@ async function runBackfillPhases(): Promise<JobResult> {
   return result;
 }
 
-export async function runHistoricalBackfillJob(): Promise<JobResult> {
+export async function runHistoricalBackfillJob(waitForCompletion = false): Promise<JobResult> {
   if (!isSupabaseConfigured()) {
     return {
       jobType: 'backfill',
@@ -381,7 +381,12 @@ export async function runHistoricalBackfillJob(): Promise<JobResult> {
       state.finishedAt = new Date().toISOString();
     }
     releaseLock('backfill');
+    return finalResult;
   })();
+
+  // GitHub Actions needs the actual phase result. Existing admin and external
+  // cron clients keep the short acknowledgment for their shorter timeouts.
+  if (waitForCompletion) return background;
 
   // Swallow any asynchronous escape so the detached task can never produce an
   // unhandled rejection that kills the server process.

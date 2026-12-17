@@ -163,3 +163,37 @@ test('admin report API rejects guests and authenticated non-admins, ignoring cli
   assert.equal((await local(url)).status, 401);
   assert.equal((await local(url, {headers:{Authorization:'Bearer fixture'}})).status, 403);
 });
+
+test('database writes send the first polygon once and restore the map alias on read', async t => {
+  const { listActiveCanonicalEvents } = await import('../server/repositories/canonicalEvents.ts');
+  process.env.SUPABASE_URL = 'https://fixture.test';
+  process.env.SUPABASE_SECRET_KEY = 'fixture';
+  const [alert] = await readCapFeed(cap('919'));
+  assert.ok(alert.polygon);
+  const previous = process.env.SOURCE_SACHET_ENABLED;
+  process.env.SOURCE_SACHET_ENABLED = 'false';
+  t.after(() => {
+    if (previous === undefined) delete process.env.SOURCE_SACHET_ENABLED;
+    else process.env.SOURCE_SACHET_ENABLED = previous;
+  });
+  let saved: Record<string, unknown> | undefined;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.includes('/present_event_details?')) return Response.json([saved]);
+    const [item] = JSON.parse(String(init.body || '[]'));
+    if (url.includes('/source_observations?')) {
+      assert.equal(item.raw_payload.polygon, undefined);
+      assert.deepEqual(item.raw_payload.polygons, alert.polygons);
+      return Response.json([{ ...item, id: 'observation' }]);
+    }
+    if (url.includes('/canonical_events?')) {
+      assert.equal(item.sachet_payload.polygon, undefined);
+      saved = { ...item, id: 'canonical', created_at: iso(-1) };
+      return Response.json([saved]);
+    }
+    return Response.json([]);
+  });
+  await persistSachetBatch([alert], 'source', iso(0));
+  const [event] = (await listActiveCanonicalEvents()).items;
+  assert.deepEqual(event.official?.polygon, alert.polygon);
+  assert.deepEqual(event.official?.polygons, alert.polygons);
+});

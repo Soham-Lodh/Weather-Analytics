@@ -26,7 +26,12 @@ export function officialEvent(alert: SachetAlert, retrieved: string): CanonicalE
 // An alert ID identifies one official bulletin, even if several districts use
 // the same message. Retry all four upserts together to repair interrupted runs.
 export async function persistSachetBatch(alerts: SachetAlert[], sourceId: string, retrieved: string) {
-  const events = alerts.map(a => officialEvent(a, retrieved));
+  // The parser also exposes the first polygon as a convenience alias. Do
+  // not upload that boundary twice to each table. Preserve the original
+  // hash below so a storage-only change never creates a new evidence row.
+  const payloads = alerts.map(a => a.polygon && a.polygon === a.polygons?.[0]
+    ? { ...a, polygon: undefined } : a);
+  const events = payloads.map(a => officialEvent(a, retrieved));
   // Keep previous observations linked. A change to content or boundaries
   // creates a revision, while a repeat only refreshes retrieved_at.
   const revisions = alerts.map(({translation, indexVersion, ...a}) => contentHash(JSON.stringify(a)));
@@ -40,7 +45,7 @@ export async function persistSachetBatch(alerts: SachetAlert[], sourceId: string
     'source_observations?on_conflict=source_id,content_hash&select=id,external_id',
     merge(events.map((e, i) => ({
       source_id: sourceId, external_id: external[i], content_hash: revisions[i],
-      title: e.title, raw_content: e.description, raw_payload: alerts[i], source_url: alerts[i].webUrl,
+      title: e.title, raw_content: e.description, raw_payload: payloads[i], source_url: alerts[i].webUrl,
       publisher: alerts[i].sender, published_at: alerts[i].sent, retrieved_at: retrieved,
       location_text: e.locationName, geometry: geometry(e), event_category: e.eventType,
     }))),
