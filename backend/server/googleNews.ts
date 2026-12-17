@@ -58,6 +58,10 @@ export async function searchGoogleNews(
 }
 
 async function fetchArticles(query: string, isCurrentNews: boolean, windowHours: number): Promise<NewsArticle[]> {
+  // Share a provider cooldown across the three ingestion queries and report
+  // lookups. Cached evidence above remains usable. A miss stays an explicit
+  // error for strict consumers rather than becoming a cached empty feed.
+  if (cache.get('news', 'rss-rate-limit')) throw new Error('Google News HTTP 429 (cooldown)');
   const searchPhrase = buildSearchPhrase(query, isCurrentNews);
   const encodedQuery = encodeURIComponent(isCurrentNews
     ? `${searchPhrase} when:${Math.ceil(windowHours / 24)}d` : searchPhrase);
@@ -72,6 +76,11 @@ async function fetchArticles(query: string, isCurrentNews: boolean, windowHours:
     signal: AbortSignal.timeout(6000),
   }).catch(() => null);
 
+  if (response?.status === 429) {
+    const header = response.headers.get('retry-after')?.trim();
+    const seconds = !header ? 60 : /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+    cache.set('news', 'rss-rate-limit', true, Number.isFinite(seconds) ? Math.max(1, Math.min(3600, seconds)) : 60);
+  }
   if (!response?.ok) throw new Error(`Google News HTTP ${response?.status || 'unavailable'}`);
   const xmlText = await response.text();
   const parsed = xmlParser.parse(xmlText);

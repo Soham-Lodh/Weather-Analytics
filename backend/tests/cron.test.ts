@@ -4,7 +4,8 @@ import { once } from 'node:events';
 import { generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import { createApp } from '../server/app.ts';
 import { verifyWorkflow } from '../server/jobs/cronAuth.ts';
-import { recentScheduledRun } from '../server/jobs/scheduler.ts';
+import { supabaseRest } from '../server/db/supabase.ts';
+import { recentMaintenanceRun, recentScheduledRun, startJobScheduler, stopJobScheduler } from '../server/jobs/scheduler.ts';
 import { backendOrigin, dispatch, tasksFor } from '../../.github/scripts/dispatch.mjs';
 
 const host = 'weather-analytics-j0i1.onrender.com';
@@ -123,4 +124,60 @@ test('backup checks a successful recent run and does not suppress notifications'
   assert.equal(calls[0].searchParams.get('status'), 'eq.COMPLETED');
   assert.equal(await recentScheduledRun('notifications', now), null);
   assert.equal(calls.length, 1);
+});
+
+test('retry edge failures on reads and stable lease claims without repeating ordinary inserts', async t => {
+  process.env.SUPABASE_URL = 'https://db.test';
+  process.env.SUPABASE_SECRET_KEY = 'fixture';
+  const calls: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    calls.push(init.body);
+    if (calls.length % 2 === 0) return Response.json(true);
+    return new Response('network error', { status: calls.length === 1 ? 521 : 520 });
+  });
+  assert.equal(await supabaseRest('job_runs'), true);
+  const claim = JSON.stringify({ p_job: 'ingestion', p_id: crypto.randomUUID() });
+  assert.equal(await supabaseRest('rpc/claim_present_job', { method: 'POST', body: claim }), true);
+  assert.deepEqual(calls.slice(2), [claim, claim]);
+  await assert.rejects(supabaseRest('job_runs', { method: 'POST', body: '{}' }), /520/);
+  assert.equal(calls.length, 5);
+});
+
+test('unavailable history blocks expensive maintenance without disabling present alerts', async t => {
+  process.env.SUPABASE_URL = 'https://db.test';
+  process.env.SUPABASE_SECRET_KEY = 'fixture';
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 400 }));
+  await assert.rejects(recentMaintenanceRun('embedding'), /history unavailable/);
+  await assert.rejects(recentMaintenanceRun('past_discovery'), /history unavailable/);
+  assert.equal(await recentScheduledRun('ingest'), null);
+});
+
+test('cold starts stagger worker claims and keep the urgent workers first', async t => {
+  process.env.SUPABASE_URL = 'https://db.test';
+  process.env.SUPABASE_SECRET_KEY = 'fixture';
+  const calls: string[] = [];
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.now() });
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('claim_present_job')) {
+      calls.push(JSON.parse(String(init.body)).p_job);
+      return Response.json(false);
+    }
+    calls.push('maintenance');
+    return Response.json([{ finished_at: new Date().toISOString() }]);
+  });
+  t.after(stopJobScheduler);
+  startJobScheduler();
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await tick(12000);
+  assert.deepEqual(calls, ['ingestion', 'citizen_verification']);
+  await tick(15000);
+  assert.equal(calls[2], 'notification');
+  assert.ok(!calls.includes('maintenance'));
+  for (let i = 0; i < 3; i++) await tick(15000);
+  assert.equal(calls.filter(k => k === 'citizen_verification').length, 2);
+  for (let i = 0; i < 6; i++) await tick(15000);
+  assert.equal(calls.filter(k => k === 'maintenance').length, 2);
 });

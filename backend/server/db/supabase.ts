@@ -18,7 +18,7 @@ export function isSupabaseConfigured(): boolean {
 }
 
 const REQUEST_TIMEOUT_MS = Number(process.env.SUPABASE_REST_TIMEOUT_MS || 20_000);
-const MAX_ATTEMPTS = Number(process.env.SUPABASE_REST_RETRIES || 2); // 1 initial + N retries
+const MAX_ATTEMPTS = Math.max(1, Number(process.env.SUPABASE_REST_RETRIES || 2) || 1);
 
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
@@ -45,6 +45,14 @@ export async function supabaseRest<T>(path: string, init: RequestInit = {}): Pro
   const secretKey = getSupabaseSecretKey();
   const target = `${url}/rest/v1/${path.replace(/^\/+/, '')}`;
 
+  // An edge failure can arrive after Postgres committed. Only replay reads,
+  // explicit upserts and the lease RPC (which reuses its stable run UUID).
+  const method = init.method?.toUpperCase() || 'GET';
+  const canReplayEdgeFailure = method === 'GET' || method === 'HEAD' ||
+    (method === 'POST' && (path === 'rpc/claim_present_job' ||
+      (path.includes('on_conflict=') && new Headers(init.headers).get('prefer')?.includes('resolution=merge-duplicates')))) ||
+    (method === 'PATCH' && path.startsWith('job_runs?id=eq.'));
+
   let lastError: Error = new Error('Supabase REST request failed');
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
@@ -67,9 +75,10 @@ export async function supabaseRest<T>(path: string, init: RequestInit = {}): Pro
         const error = new Error(
           `Supabase REST request failed (${response.status}): ${detail || response.statusText}`,
         );
-        if (RETRYABLE_STATUS.has(response.status) && attempt < MAX_ATTEMPTS) {
+        const edgeFailure = response.status === 520 || response.status === 521;
+        if ((RETRYABLE_STATUS.has(response.status) || (edgeFailure && canReplayEdgeFailure)) && attempt < MAX_ATTEMPTS) {
           lastError = error;
-          await sleep(400 * attempt);
+          await sleep(400 * attempt + Math.floor(Math.random() * 400));
           continue;
         }
         throw error;
@@ -90,12 +99,13 @@ export async function supabaseRest<T>(path: string, init: RequestInit = {}): Pro
       const isTimeout = error.name === 'TimeoutError' || error.name === 'AbortError';
       // Network-level failures and timeouts are retryable; caller-facing HTTP
       // errors we raised ourselves above are handled in the !ok branch.
-      const retryable = isTimeout || /fetch failed|network|ECONNRESET|ETIMEDOUT/i.test(error.message);
+      const retryable = isTimeout || (!error.message.startsWith('Supabase REST') &&
+        /fetch failed|network|ECONNRESET|ETIMEDOUT/i.test(error.message));
       lastError = isTimeout
         ? new Error(`Supabase REST request timed out after ${REQUEST_TIMEOUT_MS}ms: ${path.split('?')[0]}`)
         : error;
       if (retryable && attempt < MAX_ATTEMPTS) {
-        await sleep(400 * attempt);
+        await sleep(400 * attempt + Math.floor(Math.random() * 400));
         continue;
       }
       throw lastError;

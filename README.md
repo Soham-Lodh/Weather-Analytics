@@ -239,6 +239,8 @@ Render starts the scheduler in the API process. Supabase Cron can call the same 
 | discovery | Minute 40 every 12 hours |
 | backfill | Sunday 03:00 |
 
+On startup, ingestion and report verification run first. Notifications follow on the next 15-second tick. Reconciliation, lifecycle and maintenance start in stages. If maintenance cannot read job history, the scheduler backs off before checking again. Google News queries share a cooldown after HTTP 429, while cached results and SACHET continue to work. The worker still reports incomplete ingestion as partial.
+
 ### Deploy and verify
 
 1. Build the backend from source with a current Node 22 or 24 runtime, `npm ci` and `npm run build`. Run `npm start`. The deployment needs the existing [worker migration](supabase/migrations/202612140001_present_pipeline.sql). The scheduler repair adds no migration.
@@ -261,6 +263,8 @@ from net._http_response order by created desc limit 30;
 select job_type, started_at, finished_at, status, records_processed, records_rejected
 from public.job_runs order by started_at desc limit 30;
 ```
+
+Filter Render application logs for `cron.http` to find the job name, authentication method, HTTP status and duration. The `external` caller means a shared-secret request, including Supabase Cron. The `schedule` and `workflow_dispatch` callers identify GitHub. Compare timestamps with Supabase HTTP responses to confirm delivery.
 
 HTTP 401 means authentication failed. HTTP 404 on **check** usually means the wrong origin or an old backend build. HTTP 503 can mean missing configuration or a failed or partial worker. Review job history before retrying. GitHub checks for recent successful runs and respects existing worker leases. Notification dispatch gets an independent attempt even if ingestion fails. GitHub waits for the actual backfill result. Admin and Supabase retain the existing quick backfill acknowledgment, so check the final database row for those requests.
 

@@ -2976,7 +2976,13 @@ router.post('/jobs/:job', async (req: Request, res: Response) => {
   try {
     const key = req.params.job;
     if (key !== 'check' && !Object.hasOwn(ADMIN_JOB_MAP, key)) throw notFound('Unknown job');
-    const caller = await authenticateCron(req, key);
+    const startedAt = Date.now();
+    let caller = 'unauthenticated';
+    res.once('finish', () => {
+      console.info(JSON.stringify({ stage: 'cron.http', job: key, caller,
+        httpStatus: res.statusCode, durationMs: Date.now() - startedAt }));
+    });
+    caller = await authenticateCron(req, key);
     if (key === 'check') {
       res.json({ success: true, result: { jobType: 'check', status: 'COMPLETED' } });
       return;

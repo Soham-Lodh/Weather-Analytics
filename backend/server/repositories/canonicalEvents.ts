@@ -73,7 +73,9 @@ function rowToDto(row: CanonicalEventRow): CanonicalEventDto {
   return {
     id: row.id,
     eventKey: row.event_key,
-    official: row.sachet_payload || undefined,
+    official: row.sachet_payload ? {
+      ...row.sachet_payload, polygon: row.sachet_payload.polygon ?? row.sachet_payload.polygons?.[0],
+    } : undefined,
     title: row.title,
     eventType: row.event_type,
     status: row.status as CanonicalEventDto['status'],

@@ -1,4 +1,5 @@
 import { supabaseRest, isSupabaseConfigured } from '../db/supabase';
+import { unavailable } from '../lib/httpError';
 import { runIngestionJob } from './ingestionJob';
 import { runReconciliationJob } from './reconciliationJob';
 import { runLifecycleJob } from './lifecycleJob';
@@ -31,8 +32,10 @@ import { runCitizenVerificationJob } from './citizenVerificationJob';
 interface ScheduledJob {
   name: string;
   intervalMs: number;
+  startupDelayMs: number;
   run: () => Promise<unknown>;
   /** Runtime bookkeeping (kept on the job object to stay allocation-free). */
+  historyRetryAt?: number;
   lastRunAt: number;
   lastDurationMs: number;
   consecutiveFailures: number;
@@ -52,16 +55,17 @@ const DISCOVERY_INTERVAL = minutes(Number(process.env.PAST_DISCOVERY_INTERVAL_MI
 const CITIZEN_INTERVAL = minutes(Number(process.env.CITIZEN_VERIFICATION_INTERVAL_MIN), 1) * 60_000;
 
 const SCHEDULED_JOBS: ScheduledJob[] = [
-  { name: 'ingestion', intervalMs: INGEST_INTERVAL, run: () => runIngestionJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
-  { name: 'notification', intervalMs: NOTIFICATION_INTERVAL, run: () => runNotificationJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
-  { name: 'lifecycle', intervalMs: LIFECYCLE_INTERVAL, run: () => runLifecycleJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
-  { name: 'reconciliation', intervalMs: RECONCILE_INTERVAL, run: () => runReconciliationJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
-  { name: 'embedding', intervalMs: EMBEDDING_INTERVAL, run: () => runEmbeddingJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
-  { name: 'past_discovery', intervalMs: DISCOVERY_INTERVAL, run: () => runPastDiscoveryJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
-  { name: 'citizen_verification', intervalMs: CITIZEN_INTERVAL, run: () => runCitizenVerificationJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'ingestion', startupDelayMs: 0, intervalMs: INGEST_INTERVAL, run: () => runIngestionJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'notification', startupDelayMs: 15000, intervalMs: NOTIFICATION_INTERVAL, run: () => runNotificationJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'lifecycle', startupDelayMs: 75000, intervalMs: LIFECYCLE_INTERVAL, run: () => runLifecycleJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'reconciliation', startupDelayMs: 45000, intervalMs: RECONCILE_INTERVAL, run: () => runReconciliationJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'embedding', startupDelayMs: 105000, intervalMs: EMBEDDING_INTERVAL, run: () => runEmbeddingJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'past_discovery', startupDelayMs: 135000, intervalMs: DISCOVERY_INTERVAL, run: () => runPastDiscoveryJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
+  { name: 'citizen_verification', startupDelayMs: 0, intervalMs: CITIZEN_INTERVAL, run: () => runCitizenVerificationJob(), lastRunAt: 0, lastDurationMs: 0, consecutiveFailures: 0 },
 ];
 
 const runningNow = new Set<string>();
+let startupAt = 0;
 let schedulerTimer: ReturnType<typeof setTimeout> | null = null;
 let schedulerTickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -100,28 +104,39 @@ async function recentCompletion(name: string, interval: number, now: number): Pr
   const since = encodeURIComponent(new Date(now - interval).toISOString());
   const [last] = await supabaseRest<{ finished_at: string }[]>(
     `job_runs?job_type=eq.${name}&status=eq.COMPLETED&finished_at=gt.${since}&select=finished_at&order=finished_at.desc&limit=1`,
-  ).catch(() => []);
+  ).catch(() => {
+    // Never start heavy scans when the history query itself is timing out.
+    if (name === 'embedding' || name === 'past_discovery') throw unavailable('Maintenance history unavailable');
+    return [];
+  });
   const finished = Date.parse(last?.finished_at);
   return finished > now - interval && finished <= now ? finished : null;
 }
 
-/** Ticks every minute and runs any job whose interval has elapsed. */
+/** Spread startup database traffic. The tick itself performs no I/O unless a worker is due. */
 function tick(): void {
   if (!isSupabaseConfigured()) return;
   const now = Date.now();
 
   for (const job of SCHEDULED_JOBS) {
-    if (runningNow.has(job.name)) continue;
-    const due = now - job.lastRunAt >= effectiveIntervalMs(job);
+    if (runningNow.has(job.name) || now < startupAt + job.startupDelayMs) continue;
+    const due = job.historyRetryAt ? now >= job.historyRetryAt : now - job.lastRunAt >= effectiveIntervalMs(job);
     if (!due) continue;
 
     runningNow.add(job.name);
     const startedAt = now;
     let completedAt: number | null = null;
     recentMaintenanceRun(job.name, now)
+      .catch(error => {
+        // A failed preflight should not postpone maintenance for 6-12 hours.
+        job.historyRetryAt = Date.now() + Math.min(5 * 60_000 * 2 ** job.consecutiveFailures, MAX_FAILURE_BACKOFF_MS);
+        throw error;
+      })
       .then(async last => {
+        job.historyRetryAt = undefined;
         if (last) {
           completedAt = last;
+          job.consecutiveFailures = 0;
           return;
         }
         const result = await job.run();
@@ -144,7 +159,9 @@ function tick(): void {
         );
       })
       .finally(() => {
-        job.lastRunAt = completedAt ?? Date.now();
+        // Counting from completion costs an extra tick even for a subsecond
+        // report check. The in-flight guard still prevents overlapping runs.
+        job.lastRunAt = completedAt ?? (job.name === 'citizen_verification' ? startedAt : Date.now());
         runningNow.delete(job.name);
       });
   }
@@ -159,9 +176,12 @@ export function startJobScheduler(): void {
     `[scheduler] started: ingest ${INGEST_INTERVAL / 60000}min · reconcile ${RECONCILE_INTERVAL / 60000}min · lifecycle ${LIFECYCLE_INTERVAL / 60000}min · notifications ${NOTIFICATION_INTERVAL / 60000}min · embeddings ${EMBEDDING_INTERVAL / 60000}min · past-discovery ${DISCOVERY_INTERVAL / 60000}min · citizen ${CITIZEN_INTERVAL / 60000}min`,
   );
 
-  schedulerTimer = setTimeout(tick, STARTUP_DELAY_MS);
+  schedulerTimer = setTimeout(() => {
+    startupAt = Date.now();
+    tick();
+    schedulerTickTimer = setInterval(tick, 15_000);
+  }, STARTUP_DELAY_MS);
   if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
-  schedulerTickTimer = setInterval(tick, 60_000);
   // Deliberately NOT unref'd in production web process: the tick interval is
   // the platform's primary scheduler and must keep the Render service alive
   // even when no HTTP request is in flight. stopJobScheduler() clears it for
